@@ -113,9 +113,11 @@ def sample_win32_resources(pid: int) -> dict:
             "gdi_objects": int(gdi),
             "user_objects": int(usr),
         }
-    except Exception:
+    except Exception as e:
         import traceback
-        traceback.print_exc()
+        print("[LBBDSA] ERROR:", repr(e), flush=True)
+        print(traceback.format_exc(), flush=True)
+        report["error"] = repr(e)
         report["passed"] = False
     finally:
         k32.CloseHandle(h)
@@ -222,7 +224,7 @@ class MockDpiServer:
         self.blocked_sni = blocked_sni
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.bind(("0.0.0.0", 0))
         self.port = self.sock.getsockname()[1]
         self.sock.listen(64)
         self.sock.settimeout(0.5)
@@ -288,11 +290,11 @@ class MockDpiServer:
                 pass
 
 
-def proxy_connect_test(proxy_port: int, target_port: int, payload: bytes) -> bytes:
+def proxy_connect_test(proxy_port: int, target_host: str, target_port: int, payload: bytes) -> bytes:
     s = socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0)
     s.settimeout(5.0)
     try:
-        req = f"CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n".encode()
+        req = f"CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n\r\n".encode()
         s.sendall(req)
         hdr = b""
         while b"\r\n\r\n" not in hdr:
@@ -381,14 +383,25 @@ def main():
         mock = MockDpiServer(len(pq_ch), b"nyaa.si")
         mock.start()
 
-        resp1 = proxy_connect_test(18080, mock.port, pq_ch)
+        # Detect runner primary non-loopback IPv4 so MixedProxyServer's physical NIC bind connects cleanly
+        s_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s_probe.connect(("1.1.1.1", 53))
+            target_host = s_probe.getsockname()[0]
+        except Exception:
+            target_host = "127.0.0.1"
+        finally:
+            s_probe.close()
+        print(f"[LBBDSA] Mock-DPI target endpoint: {target_host}:{mock.port}", flush=True)
+
+        resp1 = proxy_connect_test(18080, target_host, mock.port, pq_ch)
         assert resp1 == b"GREENDPI_OK_200", f"Unexpected Mock-DPI response: {resp1!r}"
 
         # 20-connection concurrent stress burst
         burst_ok = [0]
         burst_lock = threading.Lock()
         def worker():
-            if proxy_connect_test(18080, mock.port, pq_ch) == b"GREENDPI_OK_200":
+            if proxy_connect_test(18080, target_host, mock.port, pq_ch) == b"GREENDPI_OK_200":
                 with burst_lock:
                     burst_ok[0] += 1
         threads = [threading.Thread(target=worker) for _ in range(20)]
