@@ -1,0 +1,36 @@
+# Local build outputs & binaries
+build/
+*.exe
+*.dll
+*.sys
+*.res
+*.o
+*.obj
+*.pdb
+*.zip
+*.rar
+*.7z
+
+# Local runtime state, logs & user config
+*.ini
+*.log
+keeper_state.json
+lbbdsa_evidence/
+
+# Credentials & tokens (NEVER commit!)
+*token*.json
+vault_config.json
+rclone.conf
+client_secret*.json
+credentials*.json
+.env
+*.key
+*.pem
+
+# IDE & OS
+.vscode/
+.vs/
+__pycache__/
+*.pyc
+Thumbs.db
+.DS_Store
