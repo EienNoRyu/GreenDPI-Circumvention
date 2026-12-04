@@ -113,6 +113,10 @@ def sample_win32_resources(pid: int) -> dict:
             "gdi_objects": int(gdi),
             "user_objects": int(usr),
         }
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        report["passed"] = False
     finally:
         k32.CloseHandle(h)
 
@@ -311,21 +315,22 @@ def main():
     os.makedirs(ev_dir, exist_ok=True)
     app_dir = os.path.dirname(exe_path)
 
-    # Write isolated safe test config (leaves runner system proxy & default route intact!)
-    ini_path = os.path.join(app_dir, "sing_green_router.ini")
+    # Write isolated safe test config matching src/config.hpp + router_config.ini
+    ini_path = os.path.join(app_dir, "router_config.ini")
     with open(ini_path, "w", encoding="utf-8") as f:
         f.write(
-            "[greentunnel]\n"
+            "[GreenTunnel]\n"
             "host=127.0.0.1\n"
-            "port=18080\n"
+            "proxy_port=18080\n"
             "system_proxy=0\n"
             "fragment_enabled=1\n"
             "fragment_size=40\n"
             "tls_records=0\n"
             "sni_midpoint=1\n"
             "dns_mode=doh\n"
-            "auto_start=1\n"
+            "turn_on_at_launch=1\n"
             "auto_firewall=0\n"
+            "[Adapter]\n"
             "adapter_enabled=1\n"
             "adapter_auto_route=0\n"
             "adapter_persist=0\n"
@@ -463,7 +468,7 @@ def main():
         print(f"[LBBDSA] Strict teardown zero lingering processes: {zero_lingering}")
 
         # Copy trace log if present
-        trace_src = os.path.join(app_dir, "sing_green_router_trace.log")
+        trace_src = os.path.join(app_dir, "logs", "sing_green_router_trace.log")
         if os.path.isfile(trace_src):
             with open(trace_src, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
