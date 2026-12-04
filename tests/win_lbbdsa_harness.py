@@ -113,12 +113,6 @@ def sample_win32_resources(pid: int) -> dict:
             "gdi_objects": int(gdi),
             "user_objects": int(usr),
         }
-    except Exception as e:
-        import traceback
-        print("[LBBDSA] ERROR:", repr(e), flush=True)
-        print(traceback.format_exc(), flush=True)
-        report["error"] = repr(e)
-        report["passed"] = False
     finally:
         k32.CloseHandle(h)
 
@@ -327,6 +321,7 @@ def main():
             "system_proxy=0\n"
             "fragment_enabled=1\n"
             "fragment_size=40\n"
+            "fragment_delay_ms=10\n"
             "tls_records=0\n"
             "sni_midpoint=1\n"
             "dns_mode=doh\n"
@@ -461,6 +456,12 @@ def main():
         report["passed"] = all(c["pass"] for c in report["checks"].values())
         assert report["passed"], f"One or more LBBDSA checks failed: {report['checks']}"
 
+    except Exception as e:
+        import traceback
+        print("[LBBDSA] ERROR:", repr(e), flush=True)
+        print(traceback.format_exc(), flush=True)
+        report["error"] = repr(e)
+        report["passed"] = False
     finally:
         if mock:
             mock.stop()
