@@ -134,6 +134,10 @@ jobs:
             '$d="$PWD\GreenDPI_Circumvention"; $z="$env:TEMP\greendpi.zip"; Invoke-WebRequest -Uri "https://github.com/' + "${{ github.repository }}" + '/releases/download/' + $tag + '/GreenDPI_Circumvention_' + $v_under + '_Win64.zip" -OutFile $z; Expand-Archive -Path $z -DestinationPath $d -Force; Remove-Item $z -Force',
             '```'
           )
+          $issueLines = gh issue list --state all --limit 25 --json number,title,state --jq '.[] | "- #\(.number) [\(.state)] \(.title)"' 2>$null
+          if ($issueLines) {
+            $lines += @("", "### Tracked GitHub Issues") + $issueLines
+          }
           $lines -join "`n" | Out-File -Encoding utf8 release_notes.md
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
