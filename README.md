@@ -4,11 +4,11 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/github/v/release/EienNoRyu/GreenDPI-Circumvention?style=for-the-badge&color=10b981&label=Release)](https://github.com/EienNoRyu/GreenDPI-Circumvention/releases/latest)
-[![Native Windows CI](https://img.shields.io/github/actions/workflow/status/EienNoRyu/GreenDPI-Circumvention/ci_build_and_release.yml?branch=Master&style=for-the-badge&logo=githubactions&logoColor=white&label=Windows%20CI%20%2B%20LBBDSA)](https://github.com/EienNoRyu/GreenDPI-Circumvention/actions/workflows/ci_build_and_release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/GreenDPI-Circumvention?style=for-the-badge&color=10b981&label=Release)](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/releases/latest)
+[![Native Windows CI](https://img.shields.io/github/actions/workflow/status/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/ci_build_and_release.yml?branch=Master&style=for-the-badge&logo=githubactions&logoColor=white&label=Windows%20CI%20%2B%20LBBDSA)](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/actions/workflows/ci_build_and_release.yml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20Native-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/EienNoRyu/GreenDPI-Circumvention/releases/latest)
-[![License](https://img.shields.io/github/license/EienNoRyu/GreenDPI-Circumvention?style=for-the-badge&color=10b981)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20Native-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/releases/latest)
+[![License](https://img.shields.io/github/license/ShinraBanshouNoRyuushin/GreenDPI-Circumvention?style=for-the-badge&color=10b981)](LICENSE)
 
 <p align="center">
   <strong>Native C++20 Windows DPI Circumvention Engine, Persistent sing-box-Style Wintun Adapter &amp; Encrypted DoH Router.</strong><br/>
@@ -45,7 +45,7 @@ ISP Deep Packet Inspection (DPI) blocks websites by inspecting plaintext TLS **S
 Run this single command in **Windows PowerShell (Administrator)** to download the latest permanent Windows x64 release, extract it cleanly, and fetch `wintun.dll` automatically:
 
 ```powershell
-$d="$PWD\GreenDPI_Circumvention"; $z="$env:TEMP\greendpi_latest.zip"; Invoke-WebRequest -Uri "https://github.com/EienNoRyu/GreenDPI-Circumvention/releases/latest/download/GreenDPI_Circumvention_v4_8_1_Win64.zip" -OutFile $z; Expand-Archive -Path $z -DestinationPath $d -Force; Remove-Item $z -Force; Write-Host "Ready: $d" -ForegroundColor Green; Get-ChildItem $d
+$d="$PWD\GreenDPI_Circumvention"; $z="$env:TEMP\greendpi_latest.zip"; Invoke-WebRequest -Uri "https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/releases/latest/download/GreenDPI_Circumvention_v4_8_1_Win64.zip" -OutFile $z; Expand-Archive -Path $z -DestinationPath $d -Force; Remove-Item $z -Force; Write-Host "Ready: $d" -ForegroundColor Green; Get-ChildItem $d
 ```
 
 > **First Launch:** Run `setup_deps.ps1` once (fetches signed `wintun.dll` and `nssm.exe`), then launch `SingGreenRouter.exe` as Administrator.
