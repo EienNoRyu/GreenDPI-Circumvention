@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 greendpi_github_sync.py — Single-script zero-dependency GitHub CI/CD & Permanent Release manager
-for GreenDPI Circumvention (EienNoRyu/GreenDPI-Circumvention).
+for GreenDPI Circumvention (ShinraBanshouNoRyuushin/GreenDPI-Circumvention).
 
 Commands:
   python3 greendpi_github_sync.py status
@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 
 UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-DEFAULT_REPO = "EienNoRyu/GreenDPI-Circumvention"
+DEFAULT_REPO = "ShinraBanshouNoRyuushin/GreenDPI-Circumvention"
 DEFAULT_BRANCH = "Master"
 
 
