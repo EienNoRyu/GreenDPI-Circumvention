@@ -62,9 +62,9 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(cfg.proxy_port));
-        // Bind 0.0.0.0 when adapter or allow_lan is enabled so BOTH 127.0.0.1:<port> AND 10.77.0.1:<port> work!
-        std::string listen_addr = (cfg.adapter_enabled || cfg.allow_lan || bind_ip == "0.0.0.0")
-            ? "0.0.0.0" : (bind_ip.empty() ? "127.0.0.1" : bind_ip);
+        // Bind GreenTunnel Core to 127.0.0.1:<port> (or 0.0.0.0 only if allow_lan && !adapter_enabled)
+        std::string listen_addr = (!cfg.adapter_enabled && (cfg.allow_lan || bind_ip == "0.0.0.0"))
+            ? "0.0.0.0" : (bind_ip.empty() || bind_ip == "0.0.0.0" ? "127.0.0.1" : bind_ip);
         if (inet_pton(AF_INET, listen_addr.c_str(), &addr.sin_addr) != 1) {
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
         }

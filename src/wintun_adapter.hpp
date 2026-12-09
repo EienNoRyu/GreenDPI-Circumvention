@@ -166,6 +166,9 @@ public:
             run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_Inbound\"");
             run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppIn\"");
             run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppOut\"");
+            if (!exe_utf8.empty()) {
+                run_hidden("netsh advfirewall firewall delete rule name=all program=\"" + exe_utf8 + "\"");
+            }
             int rc_fw = run_hidden(
                 "netsh advfirewall firewall add rule name=\"SingGreenRouterCpp_Inbound\" dir=in action=allow "
                 "profile=any protocol=TCP localport=" + std::to_string(proxy_port));
