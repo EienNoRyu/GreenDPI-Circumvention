@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability, workflow improvement, or UI/UX enhancement for GreenDPI-Circumvention
+title: "[Feature] "
+labels: ["feature"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: Describe the use case or pain point this feature solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected behavior, UI/UX interaction, and constraints.
+    validations:
+      required: true

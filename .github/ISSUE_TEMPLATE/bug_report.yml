@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a verified defect, crash, routing/runtime issue, or UI anomaly in GreenDPI-Circumvention
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include exact version details and reproduction steps. **Never paste raw tokens, passwords, or private profiles.**
+  - type: input
+    id: version
+    attributes:
+      label: Release Version
+      description: Which release tag or commit are you running?
+      placeholder: "e.g., latest release tag"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux (Ubuntu / Debian / Arch)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Critical (crash, data loss, or core failure)
+        - High (major feature broken)
+        - Medium (UI/layout glitch or secondary issue)
+        - Low (minor polish)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened vs. Expected Behavior
+      description: Clear description of the defect and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Logs
+      description: Step-by-step instructions and redacted log excerpts (no secrets).
+    validations:
+      required: true
