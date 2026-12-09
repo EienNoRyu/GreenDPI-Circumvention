@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.7.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.8.0
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -48,6 +48,7 @@
 #include "tray_popup.hpp"
 #include "system_proxy.hpp"
 #include "trace_logger.hpp"
+#include "uplink_monitor.hpp"
 #include "wintun_adapter.hpp"
 
 using namespace sgr;
@@ -116,11 +117,6 @@ enum HitId {
 
 struct LogEntry { LogLevel level; std::string text; };
 
-struct PhysicalUplink {
-    uint32_t if_index = 0;
-    std::string gw_ip;
-    std::string local_ip;
-};
 
 struct AppState {
     std::filesystem::path exe_path;
@@ -134,6 +130,7 @@ struct AppState {
     std::unique_ptr<WintunTunRouter> tun_router;
     std::unique_ptr<MixedProxyServer> proxy;
     SystemProxyManager sys_proxy;
+    UplinkMonitor uplink_monitor;
     TrayControlPopup tray_popup;
     bool tray_added = false;
     HICON tray_icon = nullptr;
@@ -204,31 +201,12 @@ void set_launch_at_login(bool enable) {
     RegCloseKey(hKey);
 }
 
-PhysicalUplink detect_physical_uplink(const std::string& exclude_ip) {
-    PhysicalUplink out{};
-    in_addr dst_a{};
-    inet_pton(AF_INET, "1.1.1.1", &dst_a);
-    MIB_IPFORWARDROW row{};
-    if (GetBestRoute(dst_a.s_addr, 0, &row) == NO_ERROR) {
-        out.if_index = row.dwForwardIfIndex;
-        in_addr gw{}; gw.s_addr = row.dwForwardNextHop;
-        char gw_buf[64]{}; inet_ntop(AF_INET, &gw, gw_buf, sizeof(gw_buf));
-        out.gw_ip = gw_buf;
-    }
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s != INVALID_SOCKET) {
-        sockaddr_in dst{}; dst.sin_family = AF_INET; dst.sin_port = htons(53); dst.sin_addr = dst_a;
-        if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
-            sockaddr_in loc{}; int len = sizeof(loc);
-            if (getsockname(s, reinterpret_cast<sockaddr*>(&loc), &len) == 0) {
-                char buf[64]{}; inet_ntop(AF_INET, &loc.sin_addr, buf, sizeof(buf));
-                if (exclude_ip != buf) out.local_ip = buf;
-            }
-        }
-        closesocket(s);
-    }
-    return out;
+bool is_another_engine_running() {
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\GreenTunnelStudioEngineMutex");
+    if (h) { CloseHandle(h); return true; }
+    return false;
 }
+
 
 void scan_binaries() {
     G.bin_wintun_ok = std::filesystem::is_regular_file(G.app_dir / "bin" / "wintun.dll");
@@ -329,15 +307,16 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.7.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.8.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
 
-    PhysicalUplink up = detect_physical_uplink(G.cfg.adapter_ip);
-    std::string phys_ip = G.cfg.outbound_ip.empty() ? up.local_ip : G.cfg.outbound_ip;
+    PhysicalUplinkInfo up = UplinkMonitor::detect_best(G.wintun.if_index(), G.cfg.adapter_ip, G.cfg.outbound_ip);
+    std::string phys_ip = (G.cfg.outbound_ip.empty() || G.cfg.outbound_ip == "auto") ? up.local_ip : G.cfg.outbound_ip;
     log_info("ENGINE", "Physical uplink: ifIndex=" + std::to_string(up.if_index) +
-                       " local=" + (phys_ip.empty() ? "auto" : phys_ip));
+                       " local=" + (phys_ip.empty() ? "auto" : phys_ip) +
+                       " gw=" + (up.gw_ip.empty() ? "none" : up.gw_ip));
 
     // 1. Service 1 -> Service 2 coordination: check evidence file, auto-create/start Service 2 if absent!
     std::string active_adapter_name = G.cfg.adapter_name;
@@ -373,12 +352,17 @@ bool start_engine() {
                            }
                            if (G.tun_router) G.tun_router->handle_ip_packet(p, n);
                        },
-                       G.cfg.adapter_mtu, G.cfg.adapter_route_metric, G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6);
+                       G.cfg.adapter_mtu, G.cfg.adapter_route_metric, active_tunnel_type, G.cfg.adapter_inet6,
+                       G.cfg.adapter_exclude_cidrs);
     }
+
+    auto refresh_cb = []() {
+        G.uplink_monitor.refresh_now("wsa-failover");
+    };
 
     // 2. Start GreenTunnel v3 Core Engine on 127.0.0.1:<port>
     G.proxy = std::make_unique<MixedProxyServer>();
-    if (!G.proxy->start(G.cfg, G.cfg.host, phys_ip, up.if_index)) {
+    if (!G.proxy->start(G.cfg, G.cfg.host, phys_ip, up.if_index, refresh_cb)) {
         G.wintun.stop(G.cfg.adapter_persist);
         if (G.engine_mutex) { ReleaseMutex(G.engine_mutex); CloseHandle(G.engine_mutex); G.engine_mutex = nullptr; }
         return false;
@@ -387,11 +371,25 @@ bool start_engine() {
     // 2b. Start Wintun L3 Router + L3 Bridge + Adapter Bridge
     if (G.cfg.adapter_enabled && G.wintun.is_up()) {
         auto send_fn = [](const uint8_t* p, size_t n) { return G.wintun.send_packet(p, n); };
-        if (G.tun_router) G.tun_router->start(G.cfg, phys_ip, up.if_index, send_fn);
+        if (G.tun_router) G.tun_router->start(G.cfg, phys_ip, up.if_index, send_fn, refresh_cb);
         if (G.l3_bridge)  G.l3_bridge->start(tun_gw, G.cfg.proxy_port, send_fn);
         G.bridge = std::make_unique<AdapterBridge>();
         G.bridge->start(G.cfg.adapter_ip, G.cfg.proxy_port, "127.0.0.1");
     }
+
+    // 2c. Start Real-Time Dynamic Physical Uplink Monitor (zero-restart Wi-Fi <-> USB Tethering & DHCP failover!)
+    G.uplink_monitor.start(
+        G.wintun.if_index(), G.cfg.adapter_ip, G.cfg.outbound_ip,
+        [](const PhysicalUplinkInfo& fresh) {
+            if (!G.running.load()) return;
+            std::string new_ip = (G.cfg.outbound_ip.empty() || G.cfg.outbound_ip == "auto")
+                ? fresh.local_ip : G.cfg.outbound_ip;
+            if (G.proxy)      G.proxy->update_uplink(fresh.if_index, new_ip);
+            if (G.tun_router) G.tun_router->update_uplink(fresh.if_index, new_ip);
+            if (G.cfg.adapter_enabled && G.cfg.adapter_auto_route && G.wintun.is_up()) {
+                G.wintun.update_physical_bypass_routes(fresh.if_index, fresh.gw_ip);
+            }
+        });
 
     // 3. GreenTunnel v3 Crash-Safe Ephemeral System Proxy
     if (G.cfg.system_proxy) {
@@ -410,6 +408,7 @@ void stop_engine(bool force_delete_adapter = false) {
     log_info("ENGINE", "[STOP] Stopping GreenTunnel Studio (keep_adapter=" +
                        std::string((!force_delete_adapter && G.cfg.adapter_persist) ? "YES" : "NO") + ")...");
     G.running = false;
+    G.uplink_monitor.stop();
     G.sys_proxy.restore();
     if (G.tun_router) { G.tun_router->stop(); G.tun_router.reset(); }
     if (G.l3_bridge)  { G.l3_bridge->stop();  G.l3_bridge.reset(); }
@@ -418,6 +417,7 @@ void stop_engine(bool force_delete_adapter = false) {
     G.wintun.stop(!force_delete_adapter && G.cfg.adapter_persist);
     if (G.engine_mutex) { ReleaseMutex(G.engine_mutex); CloseHandle(G.engine_mutex); G.engine_mutex = nullptr; }
     log_info("ENGINE", "[STOP] Engine stopped cleanly.");
+    TraceLogger::instance().flush();
     if (G.hwnd) InvalidateRect(G.hwnd, nullptr, FALSE);
 }
 
@@ -429,7 +429,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.7.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.8.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -547,7 +547,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.7", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.8", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Glowing Power Orb
@@ -568,9 +568,12 @@ void render_window(HDC hdc, int w, int h) {
         std::wstring ep_str = to_w("127.0.0.1:" + std::to_string(G.cfg.proxy_port));
         g.DrawString(ep_str.c_str(), -1, &fep, RectF(0, 222, SIDEBAR_W, 20), &sf, &epb);
 
-        uint64_t tx = G.proxy ? G.proxy->stats().tx_bytes.load() : 0;
-        uint64_t rx = G.proxy ? G.proxy->stats().rx_bytes.load() : 0;
-        uint64_t cc = G.proxy ? G.proxy->stats().total_conns.load() : 0;
+        uint64_t tx = (G.proxy ? G.proxy->stats().tx_bytes.load() : 0) +
+                      (G.tun_router ? G.tun_router->stats().tx_bytes.load() : 0);
+        uint64_t rx = (G.proxy ? G.proxy->stats().rx_bytes.load() : 0) +
+                      (G.tun_router ? G.tun_router->stats().rx_bytes.load() : 0);
+        uint64_t cc = (G.proxy ? G.proxy->stats().total_conns.load() : 0) +
+                      (G.tun_router ? G.tun_router->stats().total_conns.load() : 0);
         std::wstring tel = L"\u2191 " + format_bytes_w(tx) + L"   \u2193 " + format_bytes_w(rx) +
                            L"   \u21C5 " + std::to_wstring(cc);
         Font ftel(&ff, 8.2f, FontStyleRegular, UnitPoint);
@@ -1141,13 +1144,18 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 SetForegroundWindow(hw);
             }
             return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                if (G.running.load()) G.uplink_monitor.refresh_now("power-resume");
+            }
+            return TRUE;
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
-            stop_engine(true);
+            stop_engine(false);
             return 1;
         case WM_CLOSE:
-            // Service 2 keeps the adapter permanently in place — GUI closes cleanly without Tray!
-            stop_engine(true);
+            // Honor persist_adapter=ON so Service 2 keeps the adapter permanently in place!
+            stop_engine(false);
             DestroyWindow(hw);
             return 0;
         case WM_DESTROY:
@@ -1180,12 +1188,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     TraceLogger::instance().init(G.app_dir / G.cfg.log_dir);
     ProcessExcluder::instance().init(G.app_dir);
     G.sys_proxy.set_snapshot_path(G.app_dir / "system_proxy_snapshot.ini");
-    G.sys_proxy.recover_if_stranded();
 
     // Permanent Adapter Keeper Windows Service mode (Service #2)
     // Holds the Wintun adapter handle open forever with 0% CPU so it stays visible (greyed-out when Engine is OFF).
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--adapter-keeper") != std::wstring::npos) {
-        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.7.0...");
+        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.8.0...");
         HANDLE kmu = CreateMutexW(nullptr, TRUE, L"Global\\GreenTunnelAdapterKeeperMutex");
         if (kmu && GetLastError() == ERROR_ALREADY_EXISTS) {
             log_warn("KEEPER", "Adapter Keeper Service already running — exiting duplicate.");
@@ -1236,14 +1243,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.7.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.8.0 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
-        G.sys_proxy.recover_if_stranded();
+        if (!is_another_engine_running()) {
+            G.sys_proxy.recover_if_stranded();
+        }
 
         WNDCLASSW hwc{};
         hwc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (msg == WM_POWERBROADCAST && (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)) {
+                if (G.running.load()) G.uplink_monitor.refresh_now("service-power-resume");
+                return TRUE;
+            }
             if (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_QUERYENDSESSION) {
-                stop_engine(true);
+                stop_engine(false);
                 if (msg == WM_CLOSE) DestroyWindow(hw);
                 return 1;
             }
@@ -1263,11 +1276,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
                 DispatchMessageW(&sm);
             }
         }
-        stop_engine(true);
+        stop_engine(false);
         if (hSvcWnd && IsWindow(hSvcWnd)) DestroyWindow(hSvcWnd);
         GdiplusShutdown(gdip_token);
         WSACleanup();
         return 0;
+    }
+
+    if (!is_another_engine_running()) {
+        G.sys_proxy.recover_if_stranded();
     }
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
@@ -1291,7 +1308,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.7.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.8.0 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1314,7 +1331,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.7.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.8.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     G.tray_popup.init(
@@ -1338,7 +1355,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         DispatchMessageW(&m);
     }
 
-    stop_engine(true);
+    stop_engine(false);
     GdiplusShutdown(gdip_token);
     WSACleanup();
     return 0;

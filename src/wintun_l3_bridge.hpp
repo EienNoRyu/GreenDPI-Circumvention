@@ -1,8 +1,8 @@
 #pragma once
-// wintun_l3_bridge.hpp — Pure Wintun L3 Ring -> 127.0.0.1:<port> (GreenTunnel Core) TCP Bridge (v4.1.0).
-// Intercepts TCP connections to the Wintun virtual gateway IP (e.g. 10.77.0.2:8000) directly from the
-// Wintun L3 ring and forwards every stream cleanly into GreenTunnel Core on 127.0.0.1:8000.
-// Bypasses Windows Firewall inbound drops on local virtual IPs (wsa=10060) with ZERO inbound sockets!
+// wintun_l3_bridge.hpp — Unthrottled Wintun L3 Ring -> 127.0.0.1:<port> TCP Bridge (v4.8.0).
+// - Full RFC 7323 TCP Window Scaling (WScale=7 -> ~8 MB window).
+// - Zero-stall decoupled TX via WSAEventSelect + per-session tx_event (never blocks Wintun drain_loop).
+// - Zero-allocation stack packet builder + 64 KB recv buffer + 512 KB SO_RCVBUF/SO_SNDBUF.
 
 #ifdef _WIN32
 
@@ -26,13 +26,16 @@
 #include <windows.h>
 
 #include "trace_logger.hpp"
-#include "windivert_global.hpp"  // RFC 1071/793 IPv4/TCP checksum helpers
+#include "windivert_global.hpp"
 
 namespace sgr {
 
 class WintunL3Bridge {
 public:
     using SendPktFn = std::function<bool(const uint8_t*, size_t)>;
+    static constexpr size_t  RECV_BUF_SIZE = 65536;
+    static constexpr int     SOCK_BUF_SIZE = 524288;
+    static constexpr uint8_t OUR_WSCALE    = 7;
 
     ~WintunL3Bridge() { stop(); }
 
@@ -48,9 +51,8 @@ public:
         running_ = true;
         reaper_thread_ = std::thread(&WintunL3Bridge::reaper_loop, this);
         log_info("L3-BRIDGE", "Wintun L3 Bridge ACTIVE: " + tun_gw_ip_ + ":" + std::to_string(proxy_port_) +
-                              " (Wintun Ring) => 127.0.0.1:" + std::to_string(proxy_port_) + " (GreenTunnel)");
+                              " (Wintun Ring, WScale=7) => 127.0.0.1:" + std::to_string(proxy_port_) + " (GreenTunnel)");
 
-        // Automatic startup self-test verifying 10.77.0.2:8000 -> Wintun Ring -> GreenTunnel!
         std::thread([ip = tun_gw_ip_, p = proxy_port_]() {
             Sleep(200);
             SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -87,11 +89,11 @@ public:
     }
 
     void handle_ip_packet(const uint8_t* pkt, size_t len) {
-        if (!running_.load() || len < 40) return;
-        if ((pkt[0] >> 4) != 4) return;  // IPv4 only
+        if (!running_.load(std::memory_order_relaxed) || len < 40) return;
+        if ((pkt[0] >> 4) != 4) return;
         size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4u;
         if (ihl < 20 || len < ihl + 20) return;
-        if (pkt[9] != 6) return;  // TCP only
+        if (pkt[9] != 6) return;
 
         uint32_t dst_ip = 0;
         std::memcpy(&dst_ip, pkt + 16, 4);
@@ -123,12 +125,15 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (sessions_.find(key) != sessions_.end()) return;
+                if (sessions_.size() >= 1024) return;
                 s = std::make_shared<Session>();
                 s->key = key;
                 s->bid = ++seq_;
+                s->tx_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                 s->client_next_seq = seq + 1;
                 s->my_seq = 0x20000000u + static_cast<uint32_t>(s->bid * 65537u);
-                s->peer_wnd = std::max<uint16_t>(wnd, 16384);
+                parse_syn_options(tcp, tcp_hlen, s->client_wscale, s->wscale_enabled);
+                s->peer_wnd = std::max<uint32_t>(wnd, 16384);
                 sessions_[key] = s;
             }
             inflight_.fetch_add(1);
@@ -154,7 +159,7 @@ public:
             return;
         }
 
-        bool need_flush = false, send_ack = false, got_fin = false;
+        bool signal_tx = false, send_ack = false;
         uint32_t my_seq_snap = 0, ack_snap = 0;
         uint16_t id_snap = 0;
         {
@@ -162,7 +167,10 @@ public:
             s->last_active = std::chrono::steady_clock::now();
             if (flags & TCP_ACK) {
                 if (static_cast<int32_t>(ack - s->peer_ack) > 0) s->peer_ack = ack;
-                s->peer_wnd = std::max<uint32_t>(wnd, 4096);
+                uint32_t scaled_wnd = s->wscale_enabled
+                    ? (static_cast<uint32_t>(wnd) << s->client_wscale)
+                    : static_cast<uint32_t>(wnd);
+                s->peer_wnd = std::max<uint32_t>(scaled_wnd, 16384);
                 s->cv.notify_all();
             }
             if (plen > 0) {
@@ -177,17 +185,17 @@ public:
                         s->client_next_seq += static_cast<uint32_t>(it->second.size());
                         s->ooo.erase(it);
                     }
-                    need_flush = true;
+                    signal_tx = true;
                     send_ack = true;
                 } else if (diff < 0) {
                     uint32_t skip = static_cast<uint32_t>(-diff);
                     if (plen > skip) {
                         s->pending_tx.insert(s->pending_tx.end(), payload + skip, payload + plen);
                         s->client_next_seq += static_cast<uint32_t>(plen - skip);
-                        need_flush = true;
+                        signal_tx = true;
                     }
                     send_ack = true;
-                } else if (s->ooo.size() < 64) {
+                } else if (s->ooo.size() < 128) {
                     s->ooo[seq] = std::vector<uint8_t>(payload, payload + plen);
                     send_ack = true;
                 }
@@ -195,8 +203,8 @@ public:
             if (flags & TCP_FIN) {
                 if (static_cast<int32_t>((seq + static_cast<uint32_t>(plen)) - s->client_next_seq) == 0) {
                     s->client_next_seq += 1;
-                    got_fin = true;
-                    need_flush = true;
+                    s->client_fin = true;
+                    signal_tx = true;
                     send_ack = true;
                 }
             }
@@ -208,8 +216,7 @@ public:
         }
 
         if (send_ack) inject_tcp(key, my_seq_snap, ack_snap, TCP_ACK, 65535, id_snap, nullptr, 0);
-        if (need_flush) flush_tx(s);
-        if (got_fin && s->sock != INVALID_SOCKET) shutdown(s->sock, SD_SEND);
+        if (signal_tx && s->tx_event) SetEvent(s->tx_event);
     }
 
 private:
@@ -238,30 +245,61 @@ private:
         FlowKey key{};
         uint64_t bid = 0;
         SOCKET sock = INVALID_SOCKET;
+        HANDLE tx_event = nullptr;
         std::atomic<bool> alive{true};
         std::atomic<bool> connected{false};
+        std::atomic<bool> client_fin{false};
+        bool client_fin_sent = false;
         std::mutex mu;
         std::condition_variable cv;
         uint32_t client_next_seq = 0, my_seq = 0, peer_ack = 0, peer_wnd = 65535;
+        uint8_t  client_wscale = 0;
+        bool     wscale_enabled = false;
         uint16_t ip_id = 1;
         std::vector<uint8_t> pending_tx;
         std::map<uint32_t, std::vector<uint8_t>> ooo;
         std::chrono::steady_clock::time_point last_active = std::chrono::steady_clock::now();
+        ~Session() { if (tx_event) { CloseHandle(tx_event); tx_event = nullptr; } }
     };
 
-    static bool send_all_sock(SOCKET s, const uint8_t* data, size_t len) {
-        size_t off = 0;
-        while (off < len) {
-            int n = send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
-            if (n <= 0) return false;
-            off += static_cast<size_t>(n);
+    static void parse_syn_options(const uint8_t* tcp, size_t tcp_hlen, uint8_t& out_wscale, bool& out_has_wscale) {
+        out_wscale = 0;
+        out_has_wscale = false;
+        size_t pos = 20;
+        while (pos < tcp_hlen) {
+            uint8_t kind = tcp[pos];
+            if (kind == 0) break;
+            if (kind == 1) { ++pos; continue; }
+            if (pos + 1 >= tcp_hlen) break;
+            uint8_t olen = tcp[pos + 1];
+            if (olen < 2 || pos + olen > tcp_hlen) break;
+            if (kind == 3 && olen == 3) {
+                out_wscale = std::min<uint8_t>(tcp[pos + 2], 14);
+                out_has_wscale = true;
+            }
+            pos += olen;
         }
-        return true;
+    }
+
+    bool send_all_nonblocking(SOCKET s, const uint8_t* data, size_t len, const std::shared_ptr<Session>& sess) {
+        size_t off = 0;
+        while (off < len && running_.load(std::memory_order_relaxed) && sess->alive.load(std::memory_order_relaxed)) {
+            int n = send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
+            if (n > 0) { off += static_cast<size_t>(n); continue; }
+            if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                WSAPOLLFD pfd{}; pfd.fd = s; pfd.events = POLLOUT;
+                if (WSAPoll(&pfd, 1, 250) < 0) return false;
+                continue;
+            }
+            return false;
+        }
+        return off == len;
     }
 
     static void close_session_locked(const std::shared_ptr<Session>& s) {
         if (!s) return;
         s->alive = false;
+        if (s->tx_event) SetEvent(s->tx_event);
         if (s->sock != INVALID_SOCKET) {
             shutdown(s->sock, SD_BOTH);
             closesocket(s->sock);
@@ -281,43 +319,57 @@ private:
     }
 
     void inject_tcp(const FlowKey& k, uint32_t seq, uint32_t ack, uint8_t flags,
-                    uint16_t wnd, uint16_t ip_id, const uint8_t* payload, size_t plen, bool mss = false) {
-        size_t th = mss ? 24 : 20;
+                    uint16_t wnd, uint16_t ip_id, const uint8_t* payload, size_t plen,
+                    bool syn_opts = false, bool adv_wscale = false) {
+        size_t th = syn_opts ? (adv_wscale ? 28 : 24) : 20;
         size_t tot = 20 + th + plen;
-        std::vector<uint8_t> pkt(tot, 0);
+        if (tot > 1600) return;
+        uint8_t pkt[1600];
+        std::memset(pkt, 0, 20 + th);
         pkt[0] = 0x45;
         pkt[2] = static_cast<uint8_t>(tot >> 8); pkt[3] = static_cast<uint8_t>(tot & 0xFF);
         pkt[4] = static_cast<uint8_t>(ip_id >> 8); pkt[5] = static_cast<uint8_t>(ip_id & 0xFF);
         pkt[6] = 0x40; pkt[8] = 64; pkt[9] = 6;
-        std::memcpy(pkt.data() + 12, &k.dst_ip, 4);
-        std::memcpy(pkt.data() + 16, &k.src_ip, 4);
+        std::memcpy(pkt + 12, &k.dst_ip, 4);
+        std::memcpy(pkt + 16, &k.src_ip, 4);
         uint16_t sp = htons(k.dst_port), dp = htons(k.src_port), wn = htons(wnd);
         uint32_t sn = htonl(seq), an = htonl(ack);
-        std::memcpy(pkt.data() + 20, &sp, 2);
-        std::memcpy(pkt.data() + 22, &dp, 2);
-        std::memcpy(pkt.data() + 24, &sn, 4);
-        std::memcpy(pkt.data() + 28, &an, 4);
+        std::memcpy(pkt + 20, &sp, 2);
+        std::memcpy(pkt + 22, &dp, 2);
+        std::memcpy(pkt + 24, &sn, 4);
+        std::memcpy(pkt + 28, &an, 4);
         pkt[32] = static_cast<uint8_t>((th / 4) << 4);
         pkt[33] = flags;
-        std::memcpy(pkt.data() + 34, &wn, 2);
-        if (mss) {
+        std::memcpy(pkt + 34, &wn, 2);
+        if (syn_opts) {
             pkt[40] = 0x02; pkt[41] = 0x04;
             pkt[42] = static_cast<uint8_t>(TUN_MSS >> 8); pkt[43] = static_cast<uint8_t>(TUN_MSS & 0xFF);
+            if (adv_wscale) {
+                pkt[44] = 0x01; pkt[45] = 0x03; pkt[46] = 0x03; pkt[47] = OUR_WSCALE;
+            }
         }
-        if (plen > 0 && payload) std::memcpy(pkt.data() + 20 + th, payload, plen);
-        recalc_ipv4_tcp_checksums(pkt.data(), pkt.size());
-        if (send_fn_) send_fn_(pkt.data(), pkt.size());
+        if (plen > 0 && payload) std::memcpy(pkt + 20 + th, payload, plen);
+        recalc_ipv4_tcp_checksums(pkt, tot);
+        if (send_fn_) send_fn_(pkt, tot);
     }
 
-    void flush_tx(const std::shared_ptr<Session>& s) {
-        if (!s->connected.load() || !s->alive.load() || s->sock == INVALID_SOCKET) return;
+    bool drain_tx(const std::shared_ptr<Session>& s, SOCKET gt) {
         std::vector<uint8_t> data;
+        bool do_fin = false;
         {
             std::lock_guard<std::mutex> lk(s->mu);
-            if (s->pending_tx.empty()) return;
-            data.swap(s->pending_tx);
+            if (!s->pending_tx.empty()) data.swap(s->pending_tx);
+            if (s->client_fin.load() && s->pending_tx.empty() && !s->client_fin_sent) {
+                s->client_fin_sent = true;
+                do_fin = true;
+            }
         }
-        if (!send_all_sock(s->sock, data.data(), data.size())) s->alive = false;
+        if (!data.empty() && !send_all_nonblocking(gt, data.data(), data.size(), s)) {
+            s->alive = false;
+            return false;
+        }
+        if (do_fin) shutdown(gt, SD_SEND);
+        return true;
     }
 
     void run_worker(std::shared_ptr<Session> s) {
@@ -329,8 +381,10 @@ private:
             remove_session(s->key);
             return;
         }
-        int nodelay = 1;
-        setsockopt(gt, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        int yes = 1, bsz = SOCK_BUF_SIZE;
+        setsockopt(gt, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        setsockopt(gt, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bsz), sizeof(bsz));
+        setsockopt(gt, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bsz), sizeof(bsz));
 
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
@@ -346,6 +400,14 @@ private:
             return;
         }
 
+        WSAEVENT sock_ev = WSACreateEvent();
+        if (sock_ev == WSA_INVALID_EVENT || WSAEventSelect(gt, sock_ev, FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+            if (sock_ev != WSA_INVALID_EVENT) WSACloseEvent(sock_ev);
+            closesocket(gt);
+            remove_session(s->key);
+            return;
+        }
+
         log_trace("L3-BRIDGE", "[bridge=" + std::to_string(s->bid) + "] Wintun " + tun_gw_ip_ + ":" +
                                std::to_string(proxy_port_) + " => 127.0.0.1:" + std::to_string(proxy_port_));
         {
@@ -355,39 +417,69 @@ private:
             uint32_t syn_seq = s->my_seq;
             s->my_seq += 1;
             s->peer_ack = syn_seq;
-            inject_tcp(s->key, syn_seq, s->client_next_seq, TCP_SYN | TCP_ACK, 65535, ++s->ip_id, nullptr, 0, true);
+            inject_tcp(s->key, syn_seq, s->client_next_seq, TCP_SYN | TCP_ACK, 65535,
+                       ++s->ip_id, nullptr, 0, true, s->wscale_enabled);
         }
 
-        std::vector<uint8_t> buf(16384);
-        while (running_.load() && s->alive.load()) {
-            int n = recv(gt, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-            if (n <= 0) break;
-            size_t off = 0;
-            while (off < static_cast<size_t>(n) && running_.load() && s->alive.load()) {
-                size_t chunk = std::min(TUN_MSS, static_cast<size_t>(n) - off);
-                uint32_t seg_seq = 0, ack_val = 0;
-                uint16_t id_val = 0;
-                {
-                    std::unique_lock<std::mutex> lk(s->mu);
-                    s->last_active = std::chrono::steady_clock::now();
-                    for (int tries = 0; tries < 50 && s->alive.load() && running_.load(); ++tries) {
-                        uint32_t inflight_b = s->my_seq - s->peer_ack;
-                        uint32_t win = std::max<uint32_t>(s->peer_wnd, TUN_MSS);
-                        if (inflight_b + chunk <= win) break;
-                        s->cv.wait_for(lk, std::chrono::milliseconds(10));
+        std::vector<uint8_t> buf(RECV_BUF_SIZE);
+        HANDLE events[2] = {sock_ev, s->tx_event};
+        while (running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+            DWORD wr = WSAWaitForMultipleEvents(2, events, FALSE, 500, FALSE);
+            if (!running_.load(std::memory_order_relaxed) || !s->alive.load(std::memory_order_relaxed)) break;
+
+            if (wr == WSA_WAIT_EVENT_0 + 1) {
+                ResetEvent(s->tx_event);
+                if (!drain_tx(s, gt)) break;
+            }
+            if (wr == WSA_WAIT_EVENT_0) {
+                WSANETWORKEVENTS ne{};
+                if (WSAEnumNetworkEvents(gt, sock_ev, &ne) == SOCKET_ERROR) break;
+                if (ne.lNetworkEvents & FD_READ) {
+                    bool closed = false;
+                    while (running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+                        int n = recv(gt, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+                        if (n > 0) {
+                            size_t off = 0;
+                            while (off < static_cast<size_t>(n) && running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+                                size_t chunk = std::min(TUN_MSS, static_cast<size_t>(n) - off);
+                                uint32_t seg_seq = 0, ack_val = 0;
+                                uint16_t id_val = 0;
+                                {
+                                    std::unique_lock<std::mutex> lk(s->mu);
+                                    s->last_active = std::chrono::steady_clock::now();
+                                    s->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                                        if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) return true;
+                                        uint32_t inflight_b = s->my_seq - s->peer_ack;
+                                        uint32_t win = std::max<uint32_t>(s->peer_wnd, TUN_MSS * 4);
+                                        return (inflight_b + chunk <= win);
+                                    });
+                                    if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) break;
+                                    seg_seq = s->my_seq;
+                                    s->my_seq += static_cast<uint32_t>(chunk);
+                                    ack_val = s->client_next_seq;
+                                    id_val = ++s->ip_id;
+                                }
+                                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
+                                inject_tcp(s->key, seg_seq, ack_val, flg, 65535, id_val, buf.data() + off, chunk);
+                                off += chunk;
+                            }
+                        } else if (n == 0) { closed = true; break; }
+                        else {
+                            if (WSAGetLastError() == WSAEWOULDBLOCK) break;
+                            closed = true; break;
+                        }
                     }
-                    if (!s->alive.load() || !running_.load()) break;
-                    seg_seq = s->my_seq;
-                    s->my_seq += static_cast<uint32_t>(chunk);
-                    ack_val = s->client_next_seq;
-                    id_val = ++s->ip_id;
+                    if (closed) break;
                 }
-                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
-                inject_tcp(s->key, seg_seq, ack_val, flg, 65535, id_val, buf.data() + off, chunk);
-                off += chunk;
+                if (ne.lNetworkEvents & FD_CLOSE) break;
+            }
+            if (WaitForSingleObject(s->tx_event, 0) == WAIT_OBJECT_0) {
+                ResetEvent(s->tx_event);
+                if (!drain_tx(s, gt)) break;
             }
         }
 
+        WSACloseEvent(sock_ev);
         if (running_.load() && s->alive.load()) {
             std::lock_guard<std::mutex> lk(s->mu);
             uint32_t fseq = s->my_seq;

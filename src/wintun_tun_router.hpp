@@ -1,9 +1,10 @@
 #pragma once
-// wintun_tun_router.hpp — Pure Wintun L3 TUN-to-Winsock Transparent Global DPI Router (v3.3.0).
-// Routes all OS IPv4 TCP/UDP traffic through real Winsock sockets bound to the physical NIC
-// (via IP_UNICAST_IF + bind) with GreenTunnel v3 40B ClientHello fragmentation & RFC 8484 DoH.
-// ZERO Windows System Proxy edits, ZERO OS DNS registry edits, ZERO WinDivert outbound injection.
-// 100% ephemeral: closing/stopping/crashing destroys the Wintun adapter and reverts all routes instantly.
+// wintun_tun_router.hpp — Unthrottled, Self-Healing Wintun L3 TUN-to-Winsock DPI Router (v4.8.0).
+// - Full RFC 7323 TCP Window Scaling (parses client WScale + advertises WScale=7 -> ~8 MB window).
+// - Zero-stall decoupled TX via WSAEventSelect + per-session tx_event (Wintun drain_loop NEVER blocks!).
+// - Zero-allocation stack packet builder + 64 KB recv buffer + 512 KB SO_RCVBUF/SO_SNDBUF + SO_KEEPALIVE.
+// - Live physical uplink failover (update_uplink) + auto-refresh & retry on WSA 10049/10051/10065.
+// - Process exclusion support, concurrency caps, rate-limited error logging, and live TX/RX telemetry.
 
 #ifdef _WIN32
 
@@ -29,8 +30,9 @@
 #include "config.hpp"
 #include "dns_resolver.hpp"
 #include "dpi_engine.hpp"
+#include "process_excluder.hpp"
 #include "trace_logger.hpp"
-#include "windivert_global.hpp"  // Native RFC 1071/793/768 checksum helpers
+#include "windivert_global.hpp"
 
 #ifndef IP_UNICAST_IF
 #define IP_UNICAST_IF 31
@@ -57,27 +59,63 @@ struct FlowKeyHash {
     }
 };
 
+struct TunStats {
+    std::atomic<uint64_t> tx_bytes{0};
+    std::atomic<uint64_t> rx_bytes{0};
+    std::atomic<uint64_t> total_conns{0};
+    void reset() { tx_bytes = 0; rx_bytes = 0; total_conns = 0; }
+};
+
 class WintunTunRouter {
 public:
-    using SendPktFn = std::function<bool(const uint8_t*, size_t)>;
+    using SendPktFn       = std::function<bool(const uint8_t*, size_t)>;
+    using UplinkRefreshFn = std::function<void()>;
+
+    static constexpr size_t MAX_TCP_SESSIONS = 2048;
+    static constexpr int    MAX_DOH_INFLIGHT = 128;
+    static constexpr size_t MAX_UDP_SESSIONS = 512;
+    static constexpr size_t RECV_BUF_SIZE    = 65536;
+    static constexpr int    SOCK_BUF_SIZE    = 524288;
+    static constexpr uint8_t OUR_WSCALE      = 7;      // 128x scale -> ~8 MB receive window
 
     ~WintunTunRouter() { stop(); }
 
-    void start(const AppConfig& cfg, const std::string& phys_ip, uint32_t phys_ifidx, SendPktFn send_fn) {
+    void start(const AppConfig& cfg, const std::string& phys_ip, uint32_t phys_ifidx,
+               SendPktFn send_fn, UplinkRefreshFn refresh_cb = nullptr) {
         stop();
         cfg_ = cfg;
-        phys_ip_ = phys_ip;
-        phys_ifidx_ = phys_ifidx;
-        send_fn_ = std::move(send_fn);
+        {
+            std::lock_guard<std::mutex> lk(uplink_mu_);
+            phys_ip_    = phys_ip;
+            phys_ifidx_ = phys_ifidx;
+        }
+        send_fn_           = std::move(send_fn);
+        uplink_refresh_cb_ = std::move(refresh_cb);
+        stats_.reset();
         dns_ = std::make_unique<EncryptedDnsResolver>(
             cfg.doh_primary, cfg.doh_fallback, cfg.strict_encrypted_dns,
-            static_cast<size_t>(cfg.dns_cache_size));
+            static_cast<size_t>(std::max(cfg.dns_cache_size, 4096)));
         running_ = true;
         reaper_thread_ = std::thread(&WintunTunRouter::reaper_loop, this);
         log_info("TUN-DPI", "Global Wintun L3 TUN-to-Winsock DPI Router ACTIVE (phys_if=" +
-                            std::to_string(phys_ifidx_) + ", phys_ip=" + phys_ip_ +
-                            ", frag=" + std::to_string(cfg_.fragment_size) + "B, DoH=ON, QUIC_block=ON)");
+                            std::to_string(phys_ifidx) + ", phys_ip=" + phys_ip +
+                            ", frag=" + std::to_string(cfg_.fragment_size) +
+                            "B, WScale=7, DoH=ON, QUIC_block=ON)");
     }
+
+    // Live atomic physical uplink update called by UplinkMonitor on NIC/DHCP change
+    void update_uplink(uint32_t new_phys_ifidx, const std::string& new_phys_ip) {
+        {
+            std::lock_guard<std::mutex> lk(uplink_mu_);
+            phys_ifidx_ = new_phys_ifidx;
+            phys_ip_    = new_phys_ip;
+        }
+        if (dns_) dns_->reset_connections();
+        log_info("TUN-DPI", "Live uplink updated -> phys_if=" + std::to_string(new_phys_ifidx) +
+                            " phys_ip=" + (new_phys_ip.empty() ? "auto" : new_phys_ip));
+    }
+
+    const TunStats& stats() const { return stats_; }
 
     void stop() {
         running_ = false;
@@ -105,9 +143,8 @@ public:
     }
 
     void handle_ip_packet(const uint8_t* pkt, size_t len) {
-        if (!running_.load() || len < 20) return;
-        uint8_t ver = pkt[0] >> 4;
-        if (ver != 4) return;  // IPv4 only
+        if (!running_.load(std::memory_order_relaxed) || len < 20) return;
+        if ((pkt[0] >> 4) != 4) return;
         size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4u;
         if (ihl < 20 || len < ihl) return;
         uint16_t tot_len = (uint16_t(pkt[2]) << 8) | pkt[3];
@@ -133,17 +170,18 @@ private:
     static constexpr uint8_t TCP_RST = 0x04;
     static constexpr uint8_t TCP_PSH = 0x08;
     static constexpr uint8_t TCP_ACK = 0x10;
-
-    static constexpr size_t TUN_MSS = 1460;
+    static constexpr size_t  TUN_MSS = 1460;
 
     struct TcpSession {
         FlowKey key{};
         uint64_t cid = 0;
         SOCKET sock = INVALID_SOCKET;
+        HANDLE tx_event = nullptr;
         std::atomic<bool> alive{true};
         std::atomic<bool> connected{false};
         std::atomic<bool> client_fin{false};
         std::atomic<bool> server_fin{false};
+        bool bypass_dpi = false;
 
         std::mutex mu;
         std::condition_variable cv;
@@ -151,12 +189,19 @@ private:
         uint32_t my_seq = 0;
         uint32_t peer_ack = 0;
         uint32_t peer_wnd = 65535;
+        uint8_t  client_wscale = 0;
+        bool     wscale_enabled = false;
         uint16_t ip_id = 1;
 
         bool first_tx_done = false;
-        std::vector<uint8_t> pending_tx;        // Queued before connect() completes or while coalescing ClientHello
+        bool client_fin_sent_to_up = false;
+        std::vector<uint8_t> pending_tx;
         std::map<uint32_t, std::vector<uint8_t>> ooo_buf;
         std::chrono::steady_clock::time_point last_active = std::chrono::steady_clock::now();
+
+        ~TcpSession() {
+            if (tx_event) { CloseHandle(tx_event); tx_event = nullptr; }
+        }
     };
 
     struct UdpSession {
@@ -173,79 +218,147 @@ private:
         return buf;
     }
 
-    static bool send_all_sock(SOCKET s, const uint8_t* data, size_t len) {
-        size_t off = 0;
-        while (off < len) {
-            int n = send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
-            if (n <= 0) return false;
-            off += static_cast<size_t>(n);
+    static bool is_stale_uplink_wsa(int wsa) {
+        return wsa == WSAEADDRNOTAVAIL || wsa == WSAENETUNREACH || wsa == WSAEHOSTUNREACH || wsa == WSAENETDOWN;
+    }
+
+    static void tune_socket(SOCKET s) {
+        int yes = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        int buf_sz = SOCK_BUF_SIZE;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
+    }
+
+    bool bind_physical_socket(SOCKET s, int& out_wsa) {
+        uint32_t ifidx = 0;
+        std::string pip;
+        {
+            std::lock_guard<std::mutex> lk(uplink_mu_);
+            ifidx = phys_ifidx_;
+            pip   = phys_ip_;
+        }
+        if (ifidx != 0) {
+            DWORD if_net = htonl(ifidx);
+            setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&if_net), sizeof(if_net));
+        }
+        if (!pip.empty() && pip != "auto") {
+            sockaddr_in loc{};
+            loc.sin_family = AF_INET;
+            if (inet_pton(AF_INET, pip.c_str(), &loc.sin_addr) == 1) {
+                if (bind(s, reinterpret_cast<sockaddr*>(&loc), sizeof(loc)) == SOCKET_ERROR) {
+                    out_wsa = WSAGetLastError();
+                    return false;
+                }
+            }
         }
         return true;
     }
 
-    void bind_physical_socket(SOCKET s) const {
-        if (phys_ifidx_ != 0) {
-            DWORD if_net = htonl(phys_ifidx_);
-            setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&if_net), sizeof(if_net));
-        }
-        if (!phys_ip_.empty() && phys_ip_ != "auto") {
-            sockaddr_in loc{};
-            loc.sin_family = AF_INET;
-            if (inet_pton(AF_INET, phys_ip_.c_str(), &loc.sin_addr) == 1) {
-                bind(s, reinterpret_cast<sockaddr*>(&loc), sizeof(loc));
+    void log_connect_warn_ratelimited(uint64_t cid, uint32_t dst_ip, uint16_t dst_port, int wsa) {
+        auto now = std::chrono::steady_clock::now();
+        bool emit = false;
+        uint32_t suppressed = 0;
+        {
+            std::lock_guard<std::mutex> lk(warn_mu_);
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - warn_window_start_).count() >= 60) {
+                suppressed = warn_suppressed_;
+                warn_window_start_ = now;
+                warn_count_in_window_ = 0;
+                warn_suppressed_ = 0;
             }
+            if (warn_count_in_window_ < 15) {
+                ++warn_count_in_window_;
+                emit = true;
+            } else {
+                ++warn_suppressed_;
+            }
+        }
+        if (emit) {
+            std::string extra = suppressed > 0 ? (" (suppressed " + std::to_string(suppressed) + " repeats)") : "";
+            log_warn("TUN-DPI", "[conn=" + std::to_string(cid) + "] connect(" + ip_to_str(dst_ip) + ":" +
+                                std::to_string(dst_port) + ") failed wsa=" + std::to_string(wsa) + extra);
         }
     }
 
+    // Parse client WScale option (Kind=3, Len=3) from TCP SYN options
+    static void parse_syn_options(const uint8_t* tcp, size_t tcp_hlen, uint8_t& out_wscale, bool& out_has_wscale) {
+        out_wscale = 0;
+        out_has_wscale = false;
+        size_t pos = 20;
+        while (pos < tcp_hlen) {
+            uint8_t kind = tcp[pos];
+            if (kind == 0) break;             // EOL
+            if (kind == 1) { ++pos; continue; } // NOP
+            if (pos + 1 >= tcp_hlen) break;
+            uint8_t olen = tcp[pos + 1];
+            if (olen < 2 || pos + olen > tcp_hlen) break;
+            if (kind == 3 && olen == 3) {
+                out_wscale = std::min<uint8_t>(tcp[pos + 2], 14);
+                out_has_wscale = true;
+            }
+            pos += olen;
+        }
+    }
+
+    // Zero-allocation stack packet injection (MSS + optional WScale=7 on SYN+ACK)
     void inject_tcp_packet(const FlowKey& k, uint32_t seq, uint32_t ack, uint8_t flags,
                            uint16_t wnd, uint16_t ip_id, const uint8_t* payload, size_t plen,
-                           bool include_mss = false) {
-        size_t tcp_hlen = include_mss ? 24 : 20;
+                           bool include_syn_opts = false, bool advertise_wscale = false) {
+        size_t tcp_hlen = include_syn_opts ? (advertise_wscale ? 28 : 24) : 20;
         size_t tot_len = 20 + tcp_hlen + plen;
-        std::vector<uint8_t> pkt(tot_len, 0);
+        if (tot_len > 1600) return;
+        uint8_t pkt[1600];
+        std::memset(pkt, 0, 20 + tcp_hlen);
 
-        // IPv4 header (swap src/dst because we are replying to Windows client)
         pkt[0] = 0x45;
         pkt[2] = static_cast<uint8_t>((tot_len >> 8) & 0xFF);
         pkt[3] = static_cast<uint8_t>(tot_len & 0xFF);
         pkt[4] = static_cast<uint8_t>((ip_id >> 8) & 0xFF);
         pkt[5] = static_cast<uint8_t>(ip_id & 0xFF);
-        pkt[6] = 0x40;  // DF
-        pkt[8] = 64;    // TTL
-        pkt[9] = 6;     // TCP
-        std::memcpy(pkt.data() + 12, &k.dst_ip, 4);  // Remote IP as Src
-        std::memcpy(pkt.data() + 16, &k.src_ip, 4);  // Client IP as Dst
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 6;
+        std::memcpy(pkt + 12, &k.dst_ip, 4);
+        std::memcpy(pkt + 16, &k.src_ip, 4);
 
-        // TCP header
         uint16_t sp = htons(k.dst_port);
         uint16_t dp = htons(k.src_port);
         uint32_t seq_n = htonl(seq);
         uint32_t ack_n = htonl(ack);
         uint16_t wnd_n = htons(wnd);
-        std::memcpy(pkt.data() + 20, &sp, 2);
-        std::memcpy(pkt.data() + 22, &dp, 2);
-        std::memcpy(pkt.data() + 24, &seq_n, 4);
-        std::memcpy(pkt.data() + 28, &ack_n, 4);
+        std::memcpy(pkt + 20, &sp, 2);
+        std::memcpy(pkt + 22, &dp, 2);
+        std::memcpy(pkt + 24, &seq_n, 4);
+        std::memcpy(pkt + 28, &ack_n, 4);
         pkt[32] = static_cast<uint8_t>((tcp_hlen / 4) << 4);
         pkt[33] = flags;
-        std::memcpy(pkt.data() + 34, &wnd_n, 2);
+        std::memcpy(pkt + 34, &wnd_n, 2);
 
-        if (include_mss) {
+        if (include_syn_opts) {
             pkt[40] = 0x02; pkt[41] = 0x04;
             pkt[42] = static_cast<uint8_t>((TUN_MSS >> 8) & 0xFF);
             pkt[43] = static_cast<uint8_t>(TUN_MSS & 0xFF);
+            if (advertise_wscale) {
+                pkt[44] = 0x01;              // NOP
+                pkt[45] = 0x03;              // WScale option
+                pkt[46] = 0x03;              // Len = 3
+                pkt[47] = OUR_WSCALE;        // Shift = 7 (128x -> ~8 MB window)
+            }
         }
         if (plen > 0 && payload) {
-            std::memcpy(pkt.data() + 20 + tcp_hlen, payload, plen);
+            std::memcpy(pkt + 20 + tcp_hlen, payload, plen);
         }
 
-        recalc_ipv4_tcp_checksums(pkt.data(), pkt.size());
-        if (send_fn_) send_fn_(pkt.data(), pkt.size());
+        recalc_ipv4_tcp_checksums(pkt, tot_len);
+        if (send_fn_) send_fn_(pkt, tot_len);
     }
 
     static void close_tcp_session_locked(const std::shared_ptr<TcpSession>& s) {
         if (!s) return;
         s->alive = false;
+        if (s->tx_event) SetEvent(s->tx_event);
         if (s->sock != INVALID_SOCKET) {
             shutdown(s->sock, SD_BOTH);
             closesocket(s->sock);
@@ -254,141 +367,250 @@ private:
         s->cv.notify_all();
     }
 
-    void flush_tx_to_upstream(const std::shared_ptr<TcpSession>& s, bool force_flush) {
-        if (!s->connected.load() || !s->alive.load() || s->sock == INVALID_SOCKET) return;
+    bool send_all_nonblocking(SOCKET s, const uint8_t* data, size_t len, const std::shared_ptr<TcpSession>& sess) {
+        size_t off = 0;
+        while (off < len && running_.load(std::memory_order_relaxed) && sess->alive.load(std::memory_order_relaxed)) {
+            int n = send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                stats_.tx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                continue;
+            }
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK) {
+                WSAPOLLFD pfd{};
+                pfd.fd = s;
+                pfd.events = POLLOUT;
+                int pr = WSAPoll(&pfd, 1, 250);
+                if (pr < 0) return false;
+                continue;
+            }
+            return false;
+        }
+        return off == len;
+    }
+
+    bool drain_pending_tx_on_worker(const std::shared_ptr<TcpSession>& s, SOCKET up) {
         std::vector<uint8_t> to_send;
         bool is_first = false;
+        bool send_fin = false;
         {
             std::lock_guard<std::mutex> lk(s->mu);
-            if (s->pending_tx.empty()) return;
-            if (!s->first_tx_done) {
-                // If this is a multi-segment TLS ClientHello (e.g., Chrome/Brave post-quantum ~1.8KB),
-                // wait until the complete record arrives (up to 4096B) so SNI is cleanly found & split!
-                if (!force_flush && DpiEngine::is_tls_client_hello(s->pending_tx.data(), s->pending_tx.size())) {
-                    uint16_t rec_len = (uint16_t(s->pending_tx[3]) << 8) | s->pending_tx[4];
-                    size_t full_len = 5 + size_t(rec_len);
-                    if (full_len <= 4096 && s->pending_tx.size() < full_len) {
-                        return;  // Wait for next segment (arrives in <0.1ms on local Wintun ring)
+            if (!s->pending_tx.empty()) {
+                if (!s->first_tx_done) {
+                    // Brief coalesce if a post-quantum ClientHello spans 2 segments (<2ms on Wintun ring)
+                    if (!s->client_fin.load() &&
+                        DpiEngine::is_tls_client_hello(s->pending_tx.data(), s->pending_tx.size())) {
+                        uint16_t rec_len = (uint16_t(s->pending_tx[3]) << 8) | s->pending_tx[4];
+                        size_t full_len = 5 + size_t(rec_len);
+                        if (full_len <= 4096 && s->pending_tx.size() < full_len) {
+                            return true;  // Wait briefly for remaining ClientHello bytes
+                        }
                     }
+                    s->first_tx_done = true;
+                    is_first = true;
                 }
-                s->first_tx_done = true;
-                is_first = true;
+                to_send.swap(s->pending_tx);
             }
-            to_send.swap(s->pending_tx);
+            if (s->client_fin.load() && s->pending_tx.empty() && !s->client_fin_sent_to_up) {
+                s->client_fin_sent_to_up = true;
+                send_fin = true;
+            }
         }
 
-        if (is_first && cfg_.dpi_enabled && (s->key.dst_port == 443 || s->key.dst_port == 80 ||
-            DpiEngine::is_tls_client_hello(to_send.data(), to_send.size()) ||
-            DpiEngine::is_http_request(to_send.data(), to_send.size()))) {
-            auto frags = DpiEngine::build_fragments(
-                to_send.data(), to_send.size(), cfg_.dpi_enabled,
-                cfg_.fragment_size, cfg_.tls_records, cfg_.sni_midpoint_split);
-            for (size_t i = 0; i < frags.size(); ++i) {
-                if (!send_all_sock(s->sock, frags[i].data(), frags[i].size())) {
+        if (!to_send.empty()) {
+            if (is_first && cfg_.dpi_enabled && !s->bypass_dpi &&
+                (s->key.dst_port == 443 || s->key.dst_port == 80 ||
+                 DpiEngine::is_tls_client_hello(to_send.data(), to_send.size()) ||
+                 DpiEngine::is_http_request(to_send.data(), to_send.size()))) {
+                auto frags = DpiEngine::build_fragments(
+                    to_send.data(), to_send.size(), cfg_.dpi_enabled,
+                    cfg_.fragment_size, cfg_.tls_records, cfg_.sni_midpoint_split);
+                for (size_t i = 0; i < frags.size(); ++i) {
+                    if (!send_all_nonblocking(up, frags[i].data(), frags[i].size(), s)) {
+                        s->alive = false;
+                        return false;
+                    }
+                    if (i + 1 < frags.size() && cfg_.fragment_delay_ms > 0) {
+                        Sleep(static_cast<DWORD>(cfg_.fragment_delay_ms));
+                    }
+                }
+                std::string meta = "dst=" + ip_to_str(s->key.dst_ip) + ":" + std::to_string(s->key.dst_port) +
+                                   " frags=" + std::to_string(frags.size());
+                TraceLogger::instance().trace_io("TUN-DPI", s->cid, "DPI_TX", to_send.size(),
+                                                 meta, to_send.data(), to_send.size());
+            } else {
+                if (!send_all_nonblocking(up, to_send.data(), to_send.size(), s)) {
                     s->alive = false;
-                    return;
+                    return false;
                 }
-                if (i + 1 < frags.size() && cfg_.fragment_delay_ms > 0) {
-                    Sleep(static_cast<DWORD>(cfg_.fragment_delay_ms));
-                }
-            }
-            std::string meta = "dst=" + ip_to_str(s->key.dst_ip) + ":" + std::to_string(s->key.dst_port) +
-                               " frags=" + std::to_string(frags.size());
-            TraceLogger::instance().trace_io("TUN-DPI", s->cid, "DPI_TX", to_send.size(),
-                                             meta, to_send.data(), to_send.size());
-        } else {
-            if (!send_all_sock(s->sock, to_send.data(), to_send.size())) {
-                s->alive = false;
             }
         }
+        if (send_fin) {
+            shutdown(up, SD_SEND);
+        }
+        return true;
+    }
+
+    SOCKET connect_upstream_once(const FlowKey& k, bool bind_uplink, int& out_wsa) {
+        out_wsa = 0;
+        SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (up == INVALID_SOCKET) { out_wsa = WSAGetLastError(); return INVALID_SOCKET; }
+        tune_socket(up);
+        DWORD tv = 10000;
+        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        if (bind_uplink && !bind_physical_socket(up, out_wsa)) {
+            closesocket(up);
+            return INVALID_SOCKET;
+        }
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(k.dst_port);
+        std::memcpy(&dst.sin_addr, &k.dst_ip, 4);
+        if (connect(up, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == SOCKET_ERROR) {
+            out_wsa = WSAGetLastError();
+            closesocket(up);
+            return INVALID_SOCKET;
+        }
+        DWORD zero_tv = 0;
+        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zero_tv), sizeof(zero_tv));
+        setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&zero_tv), sizeof(zero_tv));
+        return up;
     }
 
     void run_tcp_upstream_worker(std::shared_ptr<TcpSession> s) {
         struct Guard { std::atomic<int>& c; ~Guard() { c.fetch_sub(1); } } g{inflight_workers_};
 
-        SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (up == INVALID_SOCKET) {
-            inject_tcp_packet(s->key, s->my_seq, s->client_next_seq, TCP_RST | TCP_ACK, 0, ++s->ip_id, nullptr, 0);
-            remove_tcp_session(s->key);
-            return;
+        // Check per-process exclusion if any exclusions exist
+        if (ProcessExcluder::instance().excluded_count() > 0) {
+            std::string proc = ProcessExcluder::resolve_client_process_name(
+                s->key.src_ip, s->key.src_port, s->key.dst_port);
+            if (!proc.empty() && ProcessExcluder::instance().is_excluded(proc)) {
+                s->bypass_dpi = true;
+                log_info("EXCLUDE", "[TUN conn=" + std::to_string(s->cid) + "] Excluded process '" + proc + "' -> bypassing DPI");
+            }
         }
-        int nodelay = 1;
-        setsockopt(up, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        DWORD tv = 15000;
-        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        bind_physical_socket(up);
 
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(s->key.dst_port);
-        std::memcpy(&dst.sin_addr, &s->key.dst_ip, 4);
+        int wsa = 0;
+        SOCKET up = connect_upstream_once(s->key, true, wsa);
+        if (up == INVALID_SOCKET && is_stale_uplink_wsa(wsa) && running_.load() && s->alive.load()) {
+            if (uplink_refresh_cb_) uplink_refresh_cb_();
+            up = connect_upstream_once(s->key, true, wsa);
+            if (up == INVALID_SOCKET && wsa == WSAEADDRNOTAVAIL) {
+                up = connect_upstream_once(s->key, false, wsa);
+            }
+        }
 
-        if (connect(up, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == SOCKET_ERROR || !running_.load() || !s->alive.load()) {
-            closesocket(up);
-            if (running_.load()) {
+        if (up == INVALID_SOCKET || !running_.load() || !s->alive.load()) {
+            if (up != INVALID_SOCKET) closesocket(up);
+            if (running_.load() && s->alive.load()) {
+                log_connect_warn_ratelimited(s->cid, s->key.dst_ip, s->key.dst_port, wsa);
                 inject_tcp_packet(s->key, s->my_seq, s->client_next_seq, TCP_RST | TCP_ACK, 0, ++s->ip_id, nullptr, 0);
             }
             remove_tcp_session(s->key);
             return;
         }
 
-        // Disable receive timeout now that connect succeeded (reaper handles idle)
-        DWORD zero_tv = 0;
-        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zero_tv), sizeof(zero_tv));
+        // Switch socket to non-blocking + WSAEventSelect for full-duplex zero-stall event-driven I/O!
+        WSAEVENT sock_ev = WSACreateEvent();
+        if (sock_ev == WSA_INVALID_EVENT || WSAEventSelect(up, sock_ev, FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+            if (sock_ev != WSA_INVALID_EVENT) WSACloseEvent(sock_ev);
+            closesocket(up);
+            inject_tcp_packet(s->key, s->my_seq, s->client_next_seq, TCP_RST | TCP_ACK, 0, ++s->ip_id, nullptr, 0);
+            remove_tcp_session(s->key);
+            return;
+        }
 
         {
             std::lock_guard<std::mutex> lk(s->mu);
             s->sock = up;
             s->connected = true;
             uint32_t syn_seq = s->my_seq;
-            s->my_seq += 1;  // SYN consumes 1 seq
+            s->my_seq += 1;
             s->peer_ack = syn_seq;
-            inject_tcp_packet(s->key, syn_seq, s->client_next_seq, TCP_SYN | TCP_ACK, 65535, ++s->ip_id, nullptr, 0, true);
+            inject_tcp_packet(s->key, syn_seq, s->client_next_seq, TCP_SYN | TCP_ACK, 65535,
+                              ++s->ip_id, nullptr, 0, true, s->wscale_enabled);
         }
 
-        // Upstream -> Wintun read loop
-        std::vector<uint8_t> buf(16384);
+        std::vector<uint8_t> buf(RECV_BUF_SIZE);
         bool logged_first_rx = false;
-        while (running_.load() && s->alive.load()) {
-            int n = recv(up, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-            if (n <= 0) break;
+        HANDLE events[2] = {sock_ev, s->tx_event};
 
-            if (!logged_first_rx && (s->key.dst_port == 443 || s->key.dst_port == 80)) {
-                logged_first_rx = true;
-                TraceLogger::instance().trace_io("TUN-DPI", s->cid, "UP_RX", static_cast<size_t>(n),
-                                                 "dst=" + ip_to_str(s->key.dst_ip) + ":" + std::to_string(s->key.dst_port),
-                                                 buf.data(), static_cast<size_t>(n));
+        while (running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+            DWORD wr = WSAWaitForMultipleEvents(2, events, FALSE, 500, FALSE);
+            if (!running_.load(std::memory_order_relaxed) || !s->alive.load(std::memory_order_relaxed)) break;
+
+            // 1. Drain any pending Client -> Upstream TX (decoupled from Wintun drain_loop!)
+            if (wr == WSA_WAIT_EVENT_0 + 1) {
+                ResetEvent(s->tx_event);
+                if (!drain_pending_tx_on_worker(s, up)) break;
             }
 
-            size_t off = 0;
-            while (off < static_cast<size_t>(n) && running_.load() && s->alive.load()) {
-                size_t chunk = std::min(TUN_MSS, static_cast<size_t>(n) - off);
-                uint32_t seg_seq = 0;
-                uint32_t ack_val = 0;
-                uint16_t id_val = 0;
-                {
-                    std::unique_lock<std::mutex> lk(s->mu);
-                    s->last_active = std::chrono::steady_clock::now();
-                    // Respect client receive window with bounded wait
-                    for (int tries = 0; tries < 50 && s->alive.load() && running_.load(); ++tries) {
-                        uint32_t inflight = s->my_seq - s->peer_ack;
-                        uint32_t win = std::max<uint32_t>(s->peer_wnd, TUN_MSS);
-                        if (inflight + chunk <= win) break;
-                        s->cv.wait_for(lk, std::chrono::milliseconds(10));
+            // 2. Drain any ready Upstream -> Client RX
+            if (wr == WSA_WAIT_EVENT_0) {
+                WSANETWORKEVENTS ne{};
+                if (WSAEnumNetworkEvents(up, sock_ev, &ne) == SOCKET_ERROR) break;
+                if (ne.lNetworkEvents & FD_READ) {
+                    bool closed = false;
+                    while (running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+                        int n = recv(up, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+                        if (n > 0) {
+                            stats_.rx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                            if (!logged_first_rx && (s->key.dst_port == 443 || s->key.dst_port == 80)) {
+                                logged_first_rx = true;
+                                TraceLogger::instance().trace_io("TUN-DPI", s->cid, "UP_RX", static_cast<size_t>(n),
+                                                                 "dst=" + ip_to_str(s->key.dst_ip) + ":" + std::to_string(s->key.dst_port),
+                                                                 buf.data(), static_cast<size_t>(n));
+                            }
+                            size_t off = 0;
+                            while (off < static_cast<size_t>(n) && running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+                                size_t chunk = std::min(TUN_MSS, static_cast<size_t>(n) - off);
+                                uint32_t seg_seq = 0, ack_val = 0;
+                                uint16_t id_val = 0;
+                                {
+                                    std::unique_lock<std::mutex> lk(s->mu);
+                                    s->last_active = std::chrono::steady_clock::now();
+                                    // Respect scaled client receive window (wakes instantaneously on ACK!)
+                                    s->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                                        if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) return true;
+                                        uint32_t inflight = s->my_seq - s->peer_ack;
+                                        uint32_t win = std::max<uint32_t>(s->peer_wnd, TUN_MSS * 4);
+                                        return (inflight + chunk <= win);
+                                    });
+                                    if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) break;
+                                    seg_seq = s->my_seq;
+                                    s->my_seq += static_cast<uint32_t>(chunk);
+                                    ack_val = s->client_next_seq;
+                                    id_val = ++s->ip_id;
+                                }
+                                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
+                                inject_tcp_packet(s->key, seg_seq, ack_val, flg, 65535, id_val, buf.data() + off, chunk);
+                                off += chunk;
+                            }
+                        } else if (n == 0) {
+                            closed = true;
+                            break;
+                        } else {
+                            int err = WSAGetLastError();
+                            if (err == WSAEWOULDBLOCK) break;
+                            closed = true;
+                            break;
+                        }
                     }
-                    if (!s->alive.load() || !running_.load()) break;
-                    seg_seq = s->my_seq;
-                    s->my_seq += static_cast<uint32_t>(chunk);
-                    ack_val = s->client_next_seq;
-                    id_val = ++s->ip_id;
+                    if (closed) break;
                 }
-                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
-                inject_tcp_packet(s->key, seg_seq, ack_val, flg, 65535, id_val, buf.data() + off, chunk);
-                off += chunk;
+                if (ne.lNetworkEvents & FD_CLOSE) break;
+            }
+
+            // Also drain any TX that arrived while we were injecting RX
+            if (WaitForSingleObject(s->tx_event, 0) == WAIT_OBJECT_0) {
+                ResetEvent(s->tx_event);
+                if (!drain_pending_tx_on_worker(s, up)) break;
             }
         }
 
-        // Send FIN+ACK to client if still alive
+        WSACloseEvent(sock_ev);
         if (running_.load() && s->alive.load()) {
             std::lock_guard<std::mutex> lk(s->mu);
             s->server_fin = true;
@@ -410,13 +632,7 @@ private:
             }
         }
         if (s) {
-            s->alive = false;
-            if (s->sock != INVALID_SOCKET) {
-                shutdown(s->sock, SD_BOTH);
-                closesocket(s->sock);
-                s->sock = INVALID_SOCKET;
-            }
-            s->cv.notify_all();
+            close_tcp_session_locked(s);
         }
     }
 
@@ -442,19 +658,19 @@ private:
             std::shared_ptr<TcpSession> s;
             {
                 std::lock_guard<std::mutex> lk(tcp_mu_);
-                auto it = tcp_sessions_.find(key);
-                if (it != tcp_sessions_.end()) {
-                    // Duplicate SYN while connecting — ignore
-                    return;
-                }
+                if (tcp_sessions_.find(key) != tcp_sessions_.end()) return;
+                if (tcp_sessions_.size() >= MAX_TCP_SESSIONS) return;
                 s = std::make_shared<TcpSession>();
                 s->key = key;
                 s->cid = ++conn_seq_;
+                s->tx_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                 s->client_next_seq = seq + 1;
                 s->my_seq = 0x10000000u + static_cast<uint32_t>(s->cid * 65537u);
-                s->peer_wnd = std::max<uint16_t>(wnd, 16384);
+                parse_syn_options(tcp, tcp_hlen, s->client_wscale, s->wscale_enabled);
+                s->peer_wnd = std::max<uint32_t>(wnd, 16384);
                 tcp_sessions_[key] = s;
             }
+            stats_.total_conns.fetch_add(1, std::memory_order_relaxed);
             inflight_workers_.fetch_add(1);
             std::thread(&WintunTunRouter::run_tcp_upstream_worker, this, s).detach();
             return;
@@ -478,13 +694,10 @@ private:
             return;
         }
 
-        bool need_flush = false;
-        bool force_flush = false;
+        bool signal_tx = false;
         bool send_ack = false;
-        uint32_t my_seq_snap = 0;
-        uint32_t ack_snap = 0;
+        uint32_t my_seq_snap = 0, ack_snap = 0;
         uint16_t id_snap = 0;
-        bool got_fin = false;
 
         {
             std::lock_guard<std::mutex> lk(s->mu);
@@ -493,7 +706,10 @@ private:
                 if (static_cast<int32_t>(ack - s->peer_ack) > 0) {
                     s->peer_ack = ack;
                 }
-                s->peer_wnd = std::max<uint32_t>(wnd, 4096);
+                uint32_t scaled_wnd = s->wscale_enabled
+                    ? (static_cast<uint32_t>(wnd) << s->client_wscale)
+                    : static_cast<uint32_t>(wnd);
+                s->peer_wnd = std::max<uint32_t>(scaled_wnd, 16384);
                 s->cv.notify_all();
             }
 
@@ -502,7 +718,6 @@ private:
                 if (diff == 0) {
                     s->pending_tx.insert(s->pending_tx.end(), payload, payload + plen);
                     s->client_next_seq += static_cast<uint32_t>(plen);
-                    // Drain contiguous OOO segments
                     while (!s->ooo_buf.empty()) {
                         auto it = s->ooo_buf.find(s->client_next_seq);
                         if (it == s->ooo_buf.end()) break;
@@ -510,17 +725,17 @@ private:
                         s->client_next_seq += static_cast<uint32_t>(it->second.size());
                         s->ooo_buf.erase(it);
                     }
-                    need_flush = true;
+                    signal_tx = true;
                     send_ack = true;
                 } else if (diff < 0) {
                     uint32_t skip = static_cast<uint32_t>(-diff);
                     if (plen > skip) {
                         s->pending_tx.insert(s->pending_tx.end(), payload + skip, payload + plen);
                         s->client_next_seq += static_cast<uint32_t>(plen - skip);
-                        need_flush = true;
+                        signal_tx = true;
                     }
                     send_ack = true;
-                } else if (s->ooo_buf.size() < 64) {
+                } else if (s->ooo_buf.size() < 128) {
                     s->ooo_buf[seq] = std::vector<uint8_t>(payload, payload + plen);
                     send_ack = true;
                 }
@@ -531,9 +746,7 @@ private:
                 if (fin_diff == 0) {
                     s->client_next_seq += 1;
                     s->client_fin = true;
-                    got_fin = true;
-                    force_flush = true;
-                    need_flush = true;
+                    signal_tx = true;
                     send_ack = true;
                 }
             }
@@ -548,11 +761,9 @@ private:
         if (send_ack) {
             inject_tcp_packet(key, my_seq_snap, ack_snap, TCP_ACK, 65535, id_snap, nullptr, 0);
         }
-        if (need_flush) {
-            flush_tx_to_upstream(s, force_flush);
-        }
-        if (got_fin && s->sock != INVALID_SOCKET) {
-            shutdown(s->sock, SD_SEND);
+        // NEVER block drain_loop! Just signal the session's TX event in <1 microsecond!
+        if (signal_tx && s->tx_event) {
+            SetEvent(s->tx_event);
         }
     }
 
@@ -567,18 +778,22 @@ private:
         size_t plen = len - (ihl + 8);
         if (plen == 0) return;
 
-        // 1. Drop UDP/443 (QUIC / HTTP3) so browsers immediately use TCP/443 through our 40B DPI engine!
-        if (key.dst_port == 443) {
-            return;
-        }
+        // 1. Drop UDP/443 (QUIC / HTTP3) so browsers use TCP/443 through DPI engine
+        if (key.dst_port == 443) return;
 
-        // 2. Intercept UDP/53 -> RFC 8484 DoH transparently!
+        // 2. Intercept UDP/53 -> Pooled HTTP/2 DoH with in-flight coalescing + concurrency cap
         if (key.dst_port == 53 && cfg_.dns_mode == "doh" && dns_ && plen >= 12) {
+            if (inflight_doh_.load(std::memory_order_relaxed) >= MAX_DOH_INFLIGHT) return;
             std::vector<uint8_t> query(payload, payload + plen);
             uint64_t req_id = ++dns_seq_;
-            inflight_workers_.fetch_add(1);
+            inflight_doh_.fetch_add(1, std::memory_order_relaxed);
+            inflight_workers_.fetch_add(1, std::memory_order_relaxed);
             std::thread([this, key, query = std::move(query), req_id]() {
-                struct Guard { std::atomic<int>& c; ~Guard() { c.fetch_sub(1); } } g{inflight_workers_};
+                struct Guard {
+                    std::atomic<int>& w;
+                    std::atomic<int>& d;
+                    ~Guard() { d.fetch_sub(1, std::memory_order_relaxed); w.fetch_sub(1, std::memory_order_relaxed); }
+                } g{inflight_workers_, inflight_doh_};
                 if (!running_.load() || !dns_) return;
                 auto resp = dns_->resolve_wire_doh(query, req_id);
                 if (resp.size() >= 12 && (28 + resp.size()) <= 1472 && running_.load()) {
@@ -588,7 +803,7 @@ private:
             return;
         }
 
-        // 3. General UDP forwarding via physical NIC Winsock socket
+        // 3. General UDP forwarding via live physical NIC
         std::shared_ptr<UdpSession> u;
         bool is_new = false;
         {
@@ -597,10 +812,14 @@ private:
             if (it != udp_sessions_.end()) {
                 u = it->second;
                 u->last_active = std::chrono::steady_clock::now();
-            } else if (udp_sessions_.size() < 512) {
+            } else if (udp_sessions_.size() < MAX_UDP_SESSIONS) {
                 SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                 if (s == INVALID_SOCKET) return;
-                bind_physical_socket(s);
+                int wsa = 0;
+                if (!bind_physical_socket(s, wsa) && is_stale_uplink_wsa(wsa)) {
+                    if (uplink_refresh_cb_) uplink_refresh_cb_();
+                    bind_physical_socket(s, wsa);
+                }
                 u = std::make_shared<UdpSession>();
                 u->key = key;
                 u->sock = s;
@@ -621,14 +840,14 @@ private:
             inflight_workers_.fetch_add(1);
             std::thread([this, u]() {
                 struct Guard { std::atomic<int>& c; ~Guard() { c.fetch_sub(1); } } g{inflight_workers_};
-                std::vector<uint8_t> rbuf(2048);
+                uint8_t rbuf[2048];
                 uint16_t uid = 1;
                 while (running_.load() && u->alive.load()) {
-                    int n = recv(u->sock, reinterpret_cast<char*>(rbuf.data()), static_cast<int>(rbuf.size()), 0);
+                    int n = recv(u->sock, reinterpret_cast<char*>(rbuf), sizeof(rbuf), 0);
                     if (n <= 0) break;
                     u->last_active = std::chrono::steady_clock::now();
                     if (static_cast<size_t>(n) + 28 <= 1500) {
-                        inject_udp_packet(u->key, rbuf.data(), static_cast<size_t>(n), ++uid);
+                        inject_udp_packet(u->key, rbuf, static_cast<size_t>(n), ++uid);
                     }
                 }
             }).detach();
@@ -637,7 +856,9 @@ private:
 
     void inject_udp_packet(const FlowKey& k, const uint8_t* payload, size_t plen, uint16_t ip_id) {
         size_t tot_len = 28 + plen;
-        std::vector<uint8_t> pkt(tot_len, 0);
+        if (tot_len > 1600) return;
+        uint8_t pkt[1600];
+        std::memset(pkt, 0, 28);
         pkt[0] = 0x45;
         pkt[2] = static_cast<uint8_t>((tot_len >> 8) & 0xFF);
         pkt[3] = static_cast<uint8_t>(tot_len & 0xFF);
@@ -645,20 +866,21 @@ private:
         pkt[5] = static_cast<uint8_t>(ip_id & 0xFF);
         pkt[8] = 64;
         pkt[9] = 17;
-        std::memcpy(pkt.data() + 12, &k.dst_ip, 4);
-        std::memcpy(pkt.data() + 16, &k.src_ip, 4);
+        std::memcpy(pkt + 12, &k.dst_ip, 4);
+        std::memcpy(pkt + 16, &k.src_ip, 4);
         uint16_t sp = htons(k.dst_port);
         uint16_t dp = htons(k.src_port);
         uint16_t ulen = htons(static_cast<uint16_t>(8 + plen));
-        std::memcpy(pkt.data() + 20, &sp, 2);
-        std::memcpy(pkt.data() + 22, &dp, 2);
-        std::memcpy(pkt.data() + 24, &ulen, 2);
-        std::memcpy(pkt.data() + 28, payload, plen);
-        recalc_ipv4_udp_checksums(pkt.data(), pkt.size());
-        if (send_fn_) send_fn_(pkt.data(), pkt.size());
+        std::memcpy(pkt + 20, &sp, 2);
+        std::memcpy(pkt + 22, &dp, 2);
+        std::memcpy(pkt + 24, &ulen, 2);
+        std::memcpy(pkt + 28, payload, plen);
+        recalc_ipv4_udp_checksums(pkt, tot_len);
+        if (send_fn_) send_fn_(pkt, tot_len);
     }
 
     void reaper_loop() {
+        int udp_to = std::clamp(cfg_.adapter_udp_timeout, 15, 300);
         while (running_.load()) {
             for (int i = 0; i < 20 && running_.load(); ++i) Sleep(250);
             if (!running_.load()) break;
@@ -686,7 +908,7 @@ private:
                 for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
                     auto& u = it->second;
                     if (!u->alive.load() ||
-                        std::chrono::duration_cast<std::chrono::seconds>(now - u->last_active).count() > 60) {
+                        std::chrono::duration_cast<std::chrono::seconds>(now - u->last_active).count() > udp_to) {
                         u->alive = false;
                         if (u->sock != INVALID_SOCKET) {
                             closesocket(u->sock);
@@ -702,14 +924,24 @@ private:
     }
 
     AppConfig cfg_;
+    std::mutex uplink_mu_;
     std::string phys_ip_;
     uint32_t phys_ifidx_ = 0;
     SendPktFn send_fn_;
+    UplinkRefreshFn uplink_refresh_cb_;
     std::unique_ptr<EncryptedDnsResolver> dns_;
+    TunStats stats_;
+
+    std::mutex warn_mu_;
+    std::chrono::steady_clock::time_point warn_window_start_ = std::chrono::steady_clock::now();
+    uint32_t warn_count_in_window_ = 0;
+    uint32_t warn_suppressed_ = 0;
+
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> conn_seq_{0};
     std::atomic<uint64_t> dns_seq_{0};
     std::atomic<int> inflight_workers_{0};
+    std::atomic<int> inflight_doh_{0};
 
     std::mutex tcp_mu_;
     std::unordered_map<FlowKey, std::shared_ptr<TcpSession>, FlowKeyHash> tcp_sessions_;

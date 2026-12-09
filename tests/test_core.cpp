@@ -152,6 +152,19 @@ int main() {
     auto [qname, qtype] = DnsWireCodec::extract_question(q.data(), q.size());
     assert(qname == "nyaa.si" && qtype == 1);
     std::cout << "[PASS] DNS wire codec verified\n";
+    // v4.8.0 DNS localhost short-circuit & RFC 1035 local synthesis test
+    assert(DnsWireCodec::is_localhost_name("localhost"));
+    assert(DnsWireCodec::is_localhost_name("LOCALHOST."));
+    assert(DnsWireCodec::is_localhost_name("app.localhost"));
+    assert(!DnsWireCodec::is_localhost_name("nyaa.si"));
+    auto lq = DnsWireCodec::build_query("localhost", DnsWireCodec::TYPE_A);
+    auto lresp = DnsWireCodec::build_local_response(lq, DnsWireCodec::TYPE_A);
+    auto [lips, lttl] = DnsWireCodec::parse_response(lresp.data(), lresp.size());
+    assert(lips.size() == 1 && lips[0] == "127.0.0.1");
+    assert(parse_log_level("trace") == LogLevel::Trace);
+    assert(parse_log_level("WARNING") == LogLevel::Warning);
+    std::cout << "[PASS] v4.8.0 localhost DNS synthesis & log level parser verified\n";
+
 
     auto tmp = std::filesystem::temp_directory_path() / "sgr_cpp_test";
     TraceLogger::instance().init(tmp, "unit_trace.log");
