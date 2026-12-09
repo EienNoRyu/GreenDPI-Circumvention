@@ -46,7 +46,7 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(cfg.proxy_port));
-        std::string listen_addr = cfg.allow_lan ? "0.0.0.0" : bind_ip;
+        std::string listen_addr = "0.0.0.0";  // Bind all local interfaces (127.0.0.1 + Wintun IP)
         if (inet_pton(AF_INET, listen_addr.c_str(), &addr.sin_addr) != 1) {
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         }
@@ -194,6 +194,7 @@ private:
     }
 
     void handle_client(SOCKET c, uint64_t cid) {
+        log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Accepted inbound proxy connection");
         uint8_t b0 = 0;
         if (recv(c, reinterpret_cast<char*>(&b0), 1, 0) != 1) { closesocket(c); return; }
 
