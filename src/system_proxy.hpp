@@ -1,14 +1,16 @@
 #pragma once
-// system_proxy.hpp — GreenTunnel v3 Crash-Safe Ephemeral Windows System Proxy Manager.
-// Snapshots pre-existing HKCU Internet Settings to disk BEFORE enabling 127.0.0.1:<port>,
-// broadcasts WinINet refresh immediately, and restores byte-for-byte on Stop, Close, or next-launch recovery.
+// system_proxy.hpp — GreenTunnel v3 Crash-Safe Ephemeral Windows System Proxy Manager (GUI + LocalSystem Service aware).
+// In interactive GUI mode: snapshots & updates HKCU Internet Settings.
+// In --headless Windows Service (LocalSystem) mode: snapshots & updates EVERY logged-in interactive user hive
+// under HKEY_USERS\S-1-5-21-* so browsers automatically use 127.0.0.1:<port> even when running as a Windows Service,
+// and restores every hive byte-for-byte on Stop, Service Stop, Shutdown, or crash recovery!
 
 #ifdef _WIN32
 
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include <windows.h>
 
@@ -20,8 +22,8 @@ class SystemProxyManager {
 public:
     static constexpr const wchar_t* REG_SUBKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
-    struct Snapshot {
-        bool valid = false;
+    struct HiveSnapshot {
+        std::string sid;  // "HKCU" or "S-1-5-21-..."
         DWORD proxy_enable = 0;
         bool had_server = false;
         std::string proxy_server;
@@ -31,17 +33,20 @@ public:
 
     ~SystemProxyManager() { restore(); }
 
-    void set_snapshot_path(const std::filesystem::path& path) {
-        snapshot_path_ = path;
-    }
+    void set_snapshot_path(const std::filesystem::path& path) { snapshot_path_ = path; }
+    void set_service_mode(bool svc) { service_mode_ = svc; }
 
-    // Called at app startup: if a previous run crashed/was killed while proxy was enabled, restore cleanly!
     void recover_if_stranded() {
         if (snapshot_path_.empty() || !std::filesystem::is_regular_file(snapshot_path_)) return;
-        Snapshot snap = load_snapshot_file(snapshot_path_);
-        if (snap.valid) {
-            log_warn("SYSPROXY", "Detected stranded system proxy snapshot from previous crash — restoring original settings...");
-            if (apply_snapshot(snap)) {
+        auto snaps = load_snapshot_file(snapshot_path_);
+        if (!snaps.empty()) {
+            log_warn("SYSPROXY", "Detected stranded system proxy snapshot from previous crash — restoring...");
+            bool all_ok = true;
+            for (const auto& s : snaps) {
+                if (!apply_snapshot(s)) all_ok = false;
+            }
+            if (all_ok) {
+                notify_wininet();
                 std::error_code ec;
                 std::filesystem::remove(snapshot_path_, ec);
                 log_info("SYSPROXY", "Recovered and restored original Windows System Proxy settings cleanly.");
@@ -51,89 +56,138 @@ public:
 
     bool enable(const std::string& host, int port) {
         if (active_) return true;
-        // First capture current OS proxy state (only if we don't already have an un-restored snapshot)
-        if (!snapshot_path_.empty() && std::filesystem::is_regular_file(snapshot_path_)) {
-            snap_ = load_snapshot_file(snapshot_path_);
+
+        std::vector<std::string> targets;
+        if (service_mode_) {
+            targets = enumerate_user_sids();
+            if (targets.empty()) targets.push_back("HKCU");
         } else {
-            snap_ = read_current_registry();
-            // Never snapshot our own leftover 127.0.0.1 proxy as "original"
-            if (snap_.proxy_enable == 1 && snap_.proxy_server.find("127.0.0.1:") == 0) {
-                snap_.proxy_enable = 0;
-                snap_.had_server = false;
-                snap_.proxy_server.clear();
+            targets.push_back("HKCU");
+        }
+
+        if (!snapshot_path_.empty() && std::filesystem::is_regular_file(snapshot_path_)) {
+            snaps_ = load_snapshot_file(snapshot_path_);
+        } else {
+            snaps_.clear();
+            for (const auto& sid : targets) {
+                HiveSnapshot s = read_hive(sid);
+                if (s.proxy_enable == 1 && s.proxy_server.find("127.0.0.1:") == 0) {
+                    s.proxy_enable = 0;
+                    s.had_server = false;
+                    s.proxy_server.clear();
+                }
+                snaps_.push_back(std::move(s));
             }
-            if (!snapshot_path_.empty()) {
-                save_snapshot_file(snapshot_path_, snap_);
-            }
+            if (!snapshot_path_.empty()) save_snapshot_file(snapshot_path_, snaps_);
         }
 
         std::string target = (host.empty() || host == "0.0.0.0") ? "127.0.0.1" : host;
         std::string server = target + ":" + std::to_string(port);
         std::string bypass = "localhost;127.0.0.1;::1;10.77.0.*;<local>";
 
-        HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-            log_err("SYSPROXY", "Failed to open HKCU Internet Settings registry key.");
-            return false;
+        int applied = 0;
+        for (const auto& sid : targets) {
+            HKEY hKey = open_hive_key(sid, KEY_SET_VALUE);
+            if (!hKey) continue;
+            DWORD en = 1;
+            RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&en), sizeof(en));
+            std::wstring wsrv(server.begin(), server.end());
+            std::wstring wbyp(bypass.begin(), bypass.end());
+            RegSetValueExW(hKey, L"ProxyServer", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(wsrv.c_str()),
+                           static_cast<DWORD>((wsrv.size() + 1) * sizeof(wchar_t)));
+            RegSetValueExW(hKey, L"ProxyOverride", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(wbyp.c_str()),
+                           static_cast<DWORD>((wbyp.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hKey);
+            ++applied;
         }
 
-        DWORD en = 1;
-        RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&en), sizeof(en));
-        std::wstring wsrv(server.begin(), server.end());
-        std::wstring wbyp(bypass.begin(), bypass.end());
-        RegSetValueExW(hKey, L"ProxyServer", 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(wsrv.c_str()),
-                       static_cast<DWORD>((wsrv.size() + 1) * sizeof(wchar_t)));
-        RegSetValueExW(hKey, L"ProxyOverride", 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(wbyp.c_str()),
-                       static_cast<DWORD>((wbyp.size() + 1) * sizeof(wchar_t)));
-        RegCloseKey(hKey);
-
+        if (applied == 0) {
+            log_err("SYSPROXY", "Failed to write Windows System Proxy registry settings.");
+            return false;
+        }
         notify_wininet();
         active_ = true;
-        log_info("SYSPROXY", "Ephemeral Windows System Proxy ENABLED -> " + server + " (auto-restores on stop/close/crash)");
+        log_info("SYSPROXY", "Ephemeral Windows System Proxy ENABLED -> " + server +
+                             " (hives=" + std::to_string(applied) + ", service_mode=" +
+                             std::string(service_mode_ ? "YES" : "NO") + ", auto-restores on stop/close)");
         return true;
     }
 
     void restore() {
         if (!active_) return;
         active_ = false;
-        if (apply_snapshot(snap_)) {
-            if (!snapshot_path_.empty()) {
-                std::error_code ec;
-                std::filesystem::remove(snapshot_path_, ec);
-            }
-            log_info("SYSPROXY", "Restored original Windows System Proxy settings cleanly (ProxyEnable=" +
-                                 std::to_string(snap_.proxy_enable) + ").");
+        bool all_ok = true;
+        for (const auto& s : snaps_) {
+            if (!apply_snapshot(s)) all_ok = false;
         }
+        notify_wininet();
+        if (all_ok && !snapshot_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(snapshot_path_, ec);
+        }
+        log_info("SYSPROXY", "Restored original Windows System Proxy settings cleanly (" +
+                             std::to_string(snaps_.size()) + " hive(s)).");
+        snaps_.clear();
     }
 
     bool is_active() const { return active_; }
 
 private:
+    static std::vector<std::string> enumerate_user_sids() {
+        std::vector<std::string> out;
+        DWORD idx = 0;
+        wchar_t name[256];
+        while (true) {
+            DWORD len = 255;
+            LONG rc = RegEnumKeyExW(HKEY_USERS, idx++, name, &len, nullptr, nullptr, nullptr, nullptr);
+            if (rc != ERROR_SUCCESS) break;
+            std::wstring ws(name, len);
+            // Only real interactive user SIDs (S-1-5-21-...) and skip *_Classes
+            if (ws.rfind(L"S-1-5-21-", 0) == 0 && ws.find(L"_Classes") == std::wstring::npos) {
+                std::string s(ws.begin(), ws.end());
+                out.push_back(s);
+            }
+        }
+        return out;
+    }
+
+    static HKEY open_hive_key(const std::string& sid, REGSAM access) {
+        HKEY hKey = nullptr;
+        if (sid == "HKCU" || sid.empty()) {
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, access, &hKey) == ERROR_SUCCESS) return hKey;
+            return nullptr;
+        }
+        std::wstring sub = std::wstring(sid.begin(), sid.end()) + L"\\" + REG_SUBKEY;
+        if (RegOpenKeyExW(HKEY_USERS, sub.c_str(), 0, access, &hKey) == ERROR_SUCCESS) return hKey;
+        return nullptr;
+    }
+
     static void notify_wininet() {
         HMODULE hInet = LoadLibraryW(L"wininet.dll");
-        if (!hInet) return;
-        using FnSetOpt = BOOL(WINAPI*)(void*, DWORD, void*, DWORD);
-        auto fn = reinterpret_cast<FnSetOpt>(GetProcAddress(hInet, "InternetSetOptionW"));
-        if (fn) {
-            fn(nullptr, 39 /*INTERNET_OPTION_SETTINGS_CHANGED*/, nullptr, 0);
-            fn(nullptr, 37 /*INTERNET_OPTION_REFRESH*/, nullptr, 0);
+        if (hInet) {
+            using FnSetOpt = BOOL(WINAPI*)(void*, DWORD, void*, DWORD);
+            auto fn = reinterpret_cast<FnSetOpt>(GetProcAddress(hInet, "InternetSetOptionW"));
+            if (fn) {
+                fn(nullptr, 39 /*INTERNET_OPTION_SETTINGS_CHANGED*/, nullptr, 0);
+                fn(nullptr, 37 /*INTERNET_OPTION_REFRESH*/, nullptr, 0);
+            }
+            FreeLibrary(hInet);
         }
-        FreeLibrary(hInet);
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                            reinterpret_cast<LPARAM>(L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"),
+                            SMTO_ABORTIFHUNG, 500, &res);
     }
 
     static std::string read_reg_str(HKEY hKey, const wchar_t* name, bool& exists) {
         exists = false;
         DWORD type = 0, sz = 0;
-        if (RegQueryValueExW(hKey, name, nullptr, &type, nullptr, &sz) != ERROR_SUCCESS || sz == 0) {
-            return "";
-        }
+        if (RegQueryValueExW(hKey, name, nullptr, &type, nullptr, &sz) != ERROR_SUCCESS || sz == 0) return "";
         if (type != REG_SZ && type != REG_EXPAND_SZ) return "";
         std::wstring w(sz / sizeof(wchar_t), L'\0');
-        if (RegQueryValueExW(hKey, name, nullptr, &type, reinterpret_cast<BYTE*>(w.data()), &sz) != ERROR_SUCCESS) {
-            return "";
-        }
+        if (RegQueryValueExW(hKey, name, nullptr, &type, reinterpret_cast<BYTE*>(w.data()), &sz) != ERROR_SUCCESS) return "";
         while (!w.empty() && w.back() == L'\0') w.pop_back();
         exists = true;
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -142,13 +196,11 @@ private:
         return s;
     }
 
-    static Snapshot read_current_registry() {
-        Snapshot s{};
-        s.valid = true;
-        HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
-            return s;
-        }
+    static HiveSnapshot read_hive(const std::string& sid) {
+        HiveSnapshot s{};
+        s.sid = sid;
+        HKEY hKey = open_hive_key(sid, KEY_QUERY_VALUE);
+        if (!hKey) return s;
         DWORD type = 0, val = 0, sz = sizeof(val);
         if (RegQueryValueExW(hKey, L"ProxyEnable", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz) == ERROR_SUCCESS) {
             s.proxy_enable = val;
@@ -159,11 +211,9 @@ private:
         return s;
     }
 
-    static bool apply_snapshot(const Snapshot& s) {
-        HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-            return false;
-        }
+    static bool apply_snapshot(const HiveSnapshot& s) {
+        HKEY hKey = open_hive_key(s.sid, KEY_SET_VALUE);
+        if (!hKey) return false;
         DWORD en = s.proxy_enable;
         RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&en), sizeof(en));
         if (s.had_server) {
@@ -183,43 +233,56 @@ private:
             RegDeleteValueW(hKey, L"ProxyOverride");
         }
         RegCloseKey(hKey);
-        notify_wininet();
         return true;
     }
 
-    static void save_snapshot_file(const std::filesystem::path& p, const Snapshot& s) {
+    static void save_snapshot_file(const std::filesystem::path& p, const std::vector<HiveSnapshot>& snaps) {
         std::ofstream f(p, std::ios::trunc);
         if (!f) return;
-        f << "proxy_enable=" << s.proxy_enable << "\n";
-        f << "had_server=" << (s.had_server ? 1 : 0) << "\n";
-        f << "proxy_server=" << s.proxy_server << "\n";
-        f << "had_override=" << (s.had_override ? 1 : 0) << "\n";
-        f << "proxy_override=" << s.proxy_override << "\n";
+        for (const auto& s : snaps) {
+            f << "[HIVE]\n";
+            f << "sid=" << s.sid << "\n";
+            f << "proxy_enable=" << s.proxy_enable << "\n";
+            f << "had_server=" << (s.had_server ? 1 : 0) << "\n";
+            f << "proxy_server=" << s.proxy_server << "\n";
+            f << "had_override=" << (s.had_override ? 1 : 0) << "\n";
+            f << "proxy_override=" << s.proxy_override << "\n";
+        }
     }
 
-    static Snapshot load_snapshot_file(const std::filesystem::path& p) {
-        Snapshot s{};
+    static std::vector<HiveSnapshot> load_snapshot_file(const std::filesystem::path& p) {
+        std::vector<HiveSnapshot> out;
         std::ifstream f(p);
-        if (!f) return s;
+        if (!f) return out;
+        HiveSnapshot cur{};
+        bool has_cur = false;
         std::string line;
         while (std::getline(f, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == "[HIVE]") {
+                if (has_cur) out.push_back(cur);
+                cur = HiveSnapshot{};
+                has_cur = true;
+                continue;
+            }
             size_t eq = line.find('=');
             if (eq == std::string::npos) continue;
-            std::string k = line.substr(0, eq);
-            std::string v = line.substr(eq + 1);
-            if (k == "proxy_enable") s.proxy_enable = static_cast<DWORD>(std::stoul(v));
-            else if (k == "had_server") s.had_server = (v == "1");
-            else if (k == "proxy_server") s.proxy_server = v;
-            else if (k == "had_override") s.had_override = (v == "1");
-            else if (k == "proxy_override") s.proxy_override = v;
-            s.valid = true;
+            if (!has_cur) { cur.sid = "HKCU"; has_cur = true; }
+            std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "sid") cur.sid = v;
+            else if (k == "proxy_enable") cur.proxy_enable = static_cast<DWORD>(std::stoul(v));
+            else if (k == "had_server") cur.had_server = (v == "1");
+            else if (k == "proxy_server") cur.proxy_server = v;
+            else if (k == "had_override") cur.had_override = (v == "1");
+            else if (k == "proxy_override") cur.proxy_override = v;
         }
-        return s;
+        if (has_cur) out.push_back(cur);
+        return out;
     }
 
     std::filesystem::path snapshot_path_;
-    Snapshot snap_{};
+    bool service_mode_ = false;
+    std::vector<HiveSnapshot> snaps_;
     bool active_ = false;
 };
 

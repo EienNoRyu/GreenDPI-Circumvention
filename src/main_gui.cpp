@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.2.0 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
+// main_gui.cpp — GreenTunnel Studio C++ v4.2.1 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
 // Exposes all GreenTunnel v3 options + crash-safe ephemeral System Proxy + Wintun Virtual Adapter for Proxifier + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -287,7 +287,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.2.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.2.1 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, tls_records=" +
                        std::string(G.cfg.tls_records ? "ON" : "OFF") + ", sys_proxy=" +
                        std::string(G.cfg.system_proxy ? "ON" : "OFF") + ", wintun=" +
@@ -385,7 +385,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.2.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.2.1", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -529,7 +529,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.2.0", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.2.1", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Iconic Glowing GreenTunnel Power Orb
@@ -821,6 +821,12 @@ void handle_click(int id) {
             log_err("NSSM", "nssm.exe not found in bin\\. Click 'Fetch Binaries' first.");
             return;
         }
+        if (id == HIT_BTN_NSSM_START || id == HIT_BTN_NSSM_RESTART) {
+            if (G.running.load()) {
+                log_info("NSSM", "Stopping local GUI engine first so Windows Service can take over cleanly...");
+                stop_engine();
+            }
+        }
         if (id == HIT_BTN_NSSM_INSTALL) NssmManager::install(G.app_dir, G.exe_path, G.cfg.service_name, G.cfg.service_display, G.cfg.service_startup);
         else if (id == HIT_BTN_NSSM_START)   NssmManager::run_nssm(nssm, "start \"" + G.cfg.service_name + "\"");
         else if (id == HIT_BTN_NSSM_STOP)    NssmManager::run_nssm(nssm, "stop \"" + G.cfg.service_name + "\"");
@@ -1010,12 +1016,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     G.sys_proxy.set_snapshot_path(G.app_dir / "system_proxy_snapshot.ini");
     G.sys_proxy.recover_if_stranded();  // GreenTunnel v3 crash-safety recovery on startup!
 
-    // Headless Windows Service mode
+    // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.2.0 in --headless service mode.");
-        start_engine();
-        while (G.running.load()) Sleep(500);
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.2.1 in --headless Windows Service mode.");
+        G.sys_proxy.set_service_mode(true);
+        G.sys_proxy.recover_if_stranded();
+
+        WNDCLASSW hwc{};
+        hwc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_QUERYENDSESSION) {
+                stop_engine();
+                if (msg == WM_CLOSE) DestroyWindow(hw);
+                return 1;
+            }
+            if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+            return DefWindowProcW(hw, msg, wp, lp);
+        };
+        hwc.hInstance = hInst;
+        hwc.lpszClassName = L"GreenTunnelServiceHiddenWnd";
+        RegisterClassW(&hwc);
+        HWND hSvcWnd = CreateWindowExW(0, hwc.lpszClassName, L"GreenTunnelService",
+                                       WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+
+        if (start_engine()) {
+            MSG sm{};
+            while (G.running.load() && GetMessageW(&sm, nullptr, 0, 0) > 0) {
+                TranslateMessage(&sm);
+                DispatchMessageW(&sm);
+            }
+        }
         stop_engine();
+        if (hSvcWnd && IsWindow(hSvcWnd)) DestroyWindow(hSvcWnd);
         GdiplusShutdown(gdip_token);
         WSACleanup();
         return 0;
@@ -1042,7 +1073,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.2.0 — DPI Bypass & Wintun Proxifier Adapter",
+        L"GreenTunnel Studio C++ v4.2.1 — DPI Bypass & Wintun Proxifier Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1063,7 +1094,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     });
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.2.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.2.1 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd, nCmdShow);
