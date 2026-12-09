@@ -157,11 +157,32 @@ public:
                            " (ifIndex=" + std::to_string(tun_ifidx_) + ")");
 
         if (auto_fw_) {
+            wchar_t exe_buf[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+            int n = WideCharToMultiByte(CP_UTF8, 0, exe_buf, -1, nullptr, 0, nullptr, nullptr);
+            std::string exe_utf8(n > 1 ? static_cast<size_t>(n - 1) : 0, '\0');
+            if (n > 1) WideCharToMultiByte(CP_UTF8, 0, exe_buf, -1, exe_utf8.data(), n - 1, nullptr, nullptr);
+
+            run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_Inbound\"");
+            run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppIn\"");
+            run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppOut\"");
             int rc_fw = run_hidden(
                 "netsh advfirewall firewall add rule name=\"SingGreenRouterCpp_Inbound\" dir=in action=allow "
-                "protocol=TCP localport=" + std::to_string(proxy_port));
-            log_info("FIREWALL", "Added temporary TCP/" + std::to_string(proxy_port) +
-                                 " allow rule (rc=" + std::to_string(rc_fw) + ")");
+                "profile=any protocol=TCP localport=" + std::to_string(proxy_port));
+            if (!exe_utf8.empty()) {
+                run_hidden("netsh advfirewall firewall add rule name=\"SingGreenRouterCpp_AppIn\" dir=in action=allow "
+                           "profile=any program=\"" + exe_utf8 + "\"");
+                run_hidden("netsh advfirewall firewall add rule name=\"SingGreenRouterCpp_AppOut\" dir=out action=allow "
+                           "profile=any program=\"" + exe_utf8 + "\"");
+            }
+            if (tun_ifidx_ != 0) {
+                run_hidden("powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+                           "Get-NetConnectionProfile -InterfaceIndex " + std::to_string(tun_ifidx_) +
+                           " -ErrorAction SilentlyContinue | Set-NetConnectionProfile -NetworkCategory Private "
+                           "-ErrorAction SilentlyContinue\"");
+            }
+            log_info("FIREWALL", "Added profile=any TCP/" + std::to_string(proxy_port) +
+                                 " + app allow rules & set Private profile (rc=" + std::to_string(rc_fw) + ")");
         }
 
         session_ = fnStart(adapter_, 0x400000);
@@ -252,6 +273,8 @@ public:
         }
         if (auto_fw_) {
             run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_Inbound\"");
+            run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppIn\"");
+            run_hidden("netsh advfirewall firewall delete rule name=\"SingGreenRouterCpp_AppOut\"");
             auto_fw_ = false;
         }
         if (mod_) {
