@@ -198,6 +198,21 @@ public:
         running_ = true;
         drain_thread_ = std::thread(&WintunAdapter::drain_loop, this);
 
+        if (!enable_global_tun && tun_ifidx_ != 0) {
+            // High-metric (9999) ephemeral default route on the Wintun adapter ONLY:
+            // Normal Windows traffic ignores it (stays on Wi-Fi/USB), while Proxifier's
+            // "Direct via DPI Circumvention" binds to this adapter and routes cleanly into Wintun
+            // without hitting WSAENETUNREACH (error 10051)!
+            std::string tun_gw = compute_tun_gateway(ip);
+            run_hidden("netsh interface ipv4 set interface \"" + name_ + "\" metric=9999 mtu=1500 store=active");
+            int rc_gw = run_hidden("route add 0.0.0.0 mask 0.0.0.0 " + tun_gw +
+                                   " metric 9999 if " + std::to_string(tun_ifidx_));
+            proxifier_gw_ip_ = tun_gw;
+            proxifier_gw_added_ = (rc_gw == 0);
+            log_info("WINTUN", "Proxifier interface gateway route ACTIVE (0.0.0.0/0 -> " + tun_gw +
+                               " metric=9999 if=" + std::to_string(tun_ifidx_) + " rc=" + std::to_string(rc_gw) + ")");
+        }
+
         if (enable_global_tun && tun_ifidx_ != 0) {
             std::string tun_gw = compute_tun_gateway(ip);
             run_hidden("netsh interface ipv4 set interface \"" + name_ + "\" metric=5 mtu=1500 store=active");
@@ -253,6 +268,11 @@ public:
 
     void stop() {
         running_ = false;
+        if (proxifier_gw_added_ && !proxifier_gw_ip_.empty()) {
+            run_hidden("route delete 0.0.0.0 mask 0.0.0.0 " + proxifier_gw_ip_);
+            proxifier_gw_added_ = false;
+            proxifier_gw_ip_.clear();
+        }
         if (global_routes_added_) {
             run_hidden("route delete 0.0.0.0 mask 128.0.0.0");
             run_hidden("route delete 128.0.0.0 mask 128.0.0.0");
@@ -322,6 +342,8 @@ private:
     std::string name_;
     bool auto_fw_ = false;
     bool global_routes_added_ = false;
+    bool proxifier_gw_added_ = false;
+    std::string proxifier_gw_ip_;
     uint32_t tun_ifidx_ = 0;
     std::vector<std::string> bypass_routes_;
     PacketCallback on_packet_;
