@@ -1,4 +1,4 @@
-// main_gui.cpp — SingGreenRouter C++ v3.2.2 Native Windows 11 Dark GUI + Headless Service Engine.
+// main_gui.cpp — SingGreenRouter C++ v3.2.3 Native Windows 11 Dark GUI + Headless Service Engine.
 // ZERO Windows System Proxy / OS DNS modifications. Statically linked, zero non-system DLL dependencies.
 
 #ifndef UNICODE
@@ -182,7 +182,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.2.2 (mode=" + G.cfg.routing_mode +
+    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.2.3 (mode=" + G.cfg.routing_mode +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, transparent_doh=" +
                        std::string(G.cfg.windivert_dns_doh ? "ON" : "OFF") + ", ZERO system proxy changes)...");
 
@@ -705,7 +705,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd_main = CreateWindowExW(
         0, wc.lpszClassName,
-        L"SingGreenRouter C++ v3.2.2 — Global DPI Bypass & Proxifier Wintun Engine",
+        L"SingGreenRouter C++ v3.2.3 — Global DPI Bypass & Proxifier Wintun Engine",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 976, 668,
         nullptr, nullptr, hInst, nullptr);
@@ -739,7 +739,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (G.hwnd_main) PostMessageW(G.hwnd_main, WM_APP_LOG, 0, 0);
     });
 
-    log_info("GUI", "[START] SingGreenRouter C++ v3.2.2 GUI initialized (TRACE disk log: " +
+    log_info("GUI", "[START] SingGreenRouter C++ v3.2.3 GUI initialized (TRACE disk log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd_main, nCmdShow);

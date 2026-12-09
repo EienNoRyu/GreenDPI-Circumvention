@@ -157,8 +157,14 @@ private:
                     Sleep(static_cast<DWORD>(cfg_.fragment_delay_ms));
                 }
             }
+            std::string szs;
+            for (size_t i = 0; i < frags.size() && i < 8; ++i) {
+                if (i) szs += ",";
+                szs += std::to_string(frags[i].size());
+            }
+            if (frags.size() > 8) szs += ",...";
             TraceLogger::instance().trace_io("PROXY", cid, "DPI_TX", len,
-                                             "frags=" + std::to_string(frags.size()), data, len);
+                                             "frags=" + std::to_string(frags.size()) + " sizes=" + szs, data, len);
             return true;
         };
 
@@ -168,11 +174,23 @@ private:
             first_done = true;
         }
 
-        std::thread t_down([client, upstream]() {
+        std::thread t_down([client, upstream, cid]() {
             std::vector<uint8_t> buf(16384);
+            bool logged_first = false;
             while (true) {
                 int n = recv(upstream, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-                if (n <= 0) break;
+                if (n <= 0) {
+                    if (!logged_first) {
+                        log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Upstream closed/reset before RX (n=" +
+                                           std::to_string(n) + " wsa=" + std::to_string(WSAGetLastError()) + ")");
+                    }
+                    break;
+                }
+                if (!logged_first) {
+                    logged_first = true;
+                    TraceLogger::instance().trace_io("PROXY", cid, "UP_RX", static_cast<size_t>(n),
+                                                     "first_rx", buf.data(), static_cast<size_t>(n));
+                }
                 if (!send_all(client, buf.data(), static_cast<size_t>(n))) break;
             }
             shutdown(client, SD_SEND);

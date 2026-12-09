@@ -125,14 +125,13 @@ inline std::vector<TcpChunkSpan> plan_tcp_split_spans(size_t payload_len, size_t
     if (sni_cut == 0 || sni_cut >= payload_len) return spans;
     if (frag_size < 2) frag_size = 40;
 
-    if (frag_size < sni_cut) {
-        spans.push_back({0, frag_size});
-        spans.push_back({frag_size, sni_cut - frag_size});
-        spans.push_back({sni_cut, payload_len - sni_cut});
-    } else {
-        spans.push_back({0, sni_cut});
-        spans.push_back({sni_cut, payload_len - sni_cut});
-    }
+    auto push_range = [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; i += frag_size) {
+            spans.push_back({i, std::min(frag_size, b - i)});
+        }
+    };
+    push_range(0, sni_cut);
+    push_range(sni_cut, payload_len);
     return spans;
 }
 

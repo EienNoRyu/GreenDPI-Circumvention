@@ -137,21 +137,37 @@ public:
                 }
                 return out;
             }
+            auto push_sliced = [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; i += cs) {
+                    size_t n = std::min(cs, b - i);
+                    out.emplace_back(data + i, data + i + n);
+                }
+            };
             size_t cut = find_raw_tcp_split_offset(data, len, sni_mid, cs);
-            if (cut > 0 && cut < len) {
-                out.emplace_back(data, data + cut);
-                out.emplace_back(data + cut, data + len);
+            if (sni_mid && cut > 0 && cut < len) {
+                push_sliced(0, cut);
+                push_sliced(cut, len);
                 return out;
             }
+            push_sliced(0, len);
+            return out;
         }
 
         if (is_http_request(data, len)) {
+            auto push_sliced = [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; i += cs) {
+                    size_t n = std::min(cs, b - i);
+                    out.emplace_back(data + i, data + i + n);
+                }
+            };
             size_t cut = find_raw_tcp_split_offset(data, len, true, cs);
             if (cut > 0 && cut < len) {
-                out.emplace_back(data, data + cut);
-                out.emplace_back(data + cut, data + len);
+                push_sliced(0, cut);
+                push_sliced(cut, len);
                 return out;
             }
+            push_sliced(0, len);
+            return out;
         }
 
         out.emplace_back(data, data + len);
