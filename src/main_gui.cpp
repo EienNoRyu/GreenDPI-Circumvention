@@ -1,5 +1,6 @@
-// main_gui.cpp — SingGreenRouter C++ v3.2.3 Native Windows 11 Dark GUI + Headless Service Engine.
-// ZERO Windows System Proxy / OS DNS modifications. Statically linked, zero non-system DLL dependencies.
+// main_gui.cpp — SingGreenRouter C++ v3.3.0 Native Windows 11 Dark GUI + Headless Service Engine.
+// Pure Wintun L3 TUN-to-Winsock Global Mode + Mixed Proxy for Proxifier.
+// ZERO Windows System Proxy / physical-NIC DNS modifications. Statically linked, zero non-system DLL dependencies.
 
 #ifndef UNICODE
 #define UNICODE
@@ -35,8 +36,8 @@
 #include "nssm_manager.hpp"
 #include "proxy_server.hpp"
 #include "trace_logger.hpp"
-#include "windivert_global.hpp"
 #include "wintun_adapter.hpp"
+#include "wintun_tun_router.hpp"
 
 using namespace sgr;
 
@@ -72,6 +73,12 @@ enum {
 
 struct LogEntry { LogLevel level; std::string text; };
 
+struct PhysicalUplink {
+    uint32_t if_index = 0;
+    std::string gw_ip;
+    std::string local_ip;
+};
+
 struct AppState {
     std::filesystem::path exe_path;
     std::filesystem::path app_dir;
@@ -79,8 +86,8 @@ struct AppState {
     AppConfig cfg;
 
     std::unique_ptr<WintunAdapter> wintun;
+    std::unique_ptr<WintunTunRouter> tun_router;
     std::unique_ptr<MixedProxyServer> proxy;
-    std::unique_ptr<WinDivertGlobalEngine> windivert;
     HANDLE engine_mutex = nullptr;
     std::atomic<bool> running{false};
 
@@ -142,33 +149,69 @@ void set_chk(HWND parent, int id, bool v) {
     SendMessageW(GetDlgItem(parent, id), BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
-std::string detect_physical_outbound_ip(const std::string& exclude_ip) {
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) return "";
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(53);
-    inet_pton(AF_INET, "1.1.1.1", &dst.sin_addr);
-    std::string out;
-    if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
-        sockaddr_in loc{};
-        int len = sizeof(loc);
-        if (getsockname(s, reinterpret_cast<sockaddr*>(&loc), &len) == 0) {
-            char buf[64]{};
-            inet_ntop(AF_INET, &loc.sin_addr, buf, sizeof(buf));
-            if (exclude_ip != buf) out = buf;
+PhysicalUplink detect_physical_uplink(const std::string& exclude_ip) {
+    PhysicalUplink out{};
+    in_addr dst_a{};
+    inet_pton(AF_INET, "1.1.1.1", &dst_a);
+    MIB_IPFORWARDROW row{};
+    if (GetBestRoute(dst_a.s_addr, 0, &row) == NO_ERROR) {
+        out.if_index = row.dwForwardIfIndex;
+        in_addr gw{};
+        gw.s_addr = row.dwForwardNextHop;
+        char gw_buf[64]{};
+        inet_ntop(AF_INET, &gw, gw_buf, sizeof(gw_buf));
+        out.gw_ip = gw_buf;
+
+        DWORD tbl_sz = 0;
+        if (GetIpAddrTable(nullptr, &tbl_sz, FALSE) == ERROR_INSUFFICIENT_BUFFER && tbl_sz > 0) {
+            std::vector<uint8_t> buf(tbl_sz);
+            auto* tbl = reinterpret_cast<MIB_IPADDRTABLE*>(buf.data());
+            if (GetIpAddrTable(tbl, &tbl_sz, FALSE) == NO_ERROR) {
+                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                    if (tbl->table[i].dwIndex == out.if_index) {
+                        in_addr loc{};
+                        loc.s_addr = tbl->table[i].dwAddr;
+                        char lbuf[64]{};
+                        inet_ntop(AF_INET, &loc, lbuf, sizeof(lbuf));
+                        if (exclude_ip != lbuf) {
+                            out.local_ip = lbuf;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
-    closesocket(s);
+
+    if (out.local_ip.empty()) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s != INVALID_SOCKET) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(53);
+            dst.sin_addr = dst_a;
+            if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
+                sockaddr_in loc{};
+                int len = sizeof(loc);
+                if (getsockname(s, reinterpret_cast<sockaddr*>(&loc), &len) == 0) {
+                    char buf[64]{};
+                    inet_ntop(AF_INET, &loc.sin_addr, buf, sizeof(buf));
+                    if (exclude_ip != buf) out.local_ip = buf;
+                }
+            }
+            closesocket(s);
+        }
+    }
     return out;
 }
 
 void update_status_bar() {
     if (!G.lbl_status) return;
+    bool global_on = G.tun_router && G.wintun && G.wintun->has_global_routes();
     std::string st = G.running.load()
-        ? ("RUNNING  |  Global WinDivert=" + std::string(G.windivert && G.windivert->is_active() ? "ACTIVE" : "OFF") +
+        ? ("RUNNING  |  Global Wintun TUN=" + std::string(global_on ? "ACTIVE" : "OFF") +
            "  |  Proxifier=" + G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port) + "  |  System Proxy=UNTOUCHED")
-        : "STOPPED  |  OS Networking 100% Direct (Zero System Proxy / Zero OS DNS Edits)";
+        : "STOPPED  |  OS Networking 100% Direct (Zero System Proxy / Zero Physical-NIC DNS Edits)";
     SetWindowTextW(G.lbl_status, to_w(st).c_str());
 }
 
@@ -182,54 +225,74 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.2.3 (mode=" + G.cfg.routing_mode +
-                       ", frag=" + std::to_string(G.cfg.fragment_size) + "B, transparent_doh=" +
-                       std::string(G.cfg.windivert_dns_doh ? "ON" : "OFF") + ", ZERO system proxy changes)...");
+    bool enable_global = (G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "global-windivert");
+    bool enable_proxy  = (G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "proxifier-wintun");
 
-    std::string phys_ip = G.cfg.outbound_ip.empty()
-        ? detect_physical_outbound_ip(G.cfg.adapter_ip)
-        : G.cfg.outbound_ip;
-    log_info("ENGINE", "Physical outbound interface IP: " + (phys_ip.empty() ? "auto" : phys_ip));
+    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.3.0 (mode=" + G.cfg.routing_mode +
+                       ", frag=" + std::to_string(G.cfg.fragment_size) + "B, global_tun=" +
+                       std::string(enable_global ? "ON" : "OFF") + ", ZERO system proxy changes)...");
 
-    if ((G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "proxifier-wintun") && G.cfg.adapter_enabled) {
+    PhysicalUplink uplink = detect_physical_uplink(G.cfg.adapter_ip);
+    std::string phys_ip = G.cfg.outbound_ip.empty() ? uplink.local_ip : G.cfg.outbound_ip;
+    log_info("ENGINE", "Physical uplink detected: ifIndex=" + std::to_string(uplink.if_index) +
+                       " local=" + (phys_ip.empty() ? "auto" : phys_ip) +
+                       " gw=" + (uplink.gw_ip.empty() ? "none" : uplink.gw_ip));
+
+    if (enable_global || (enable_proxy && G.cfg.adapter_enabled)) {
         G.wintun = std::make_unique<WintunAdapter>();
-        G.wintun->start(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
-                        G.cfg.proxy_port, G.cfg.auto_firewall);
-        G.proxy = std::make_unique<MixedProxyServer>();
-        G.proxy->start(G.cfg, G.cfg.adapter_ip, phys_ip);
+        WintunAdapter::PacketCallback cb = nullptr;
+        if (enable_global) {
+            G.tun_router = std::make_unique<WintunTunRouter>();
+            cb = [](const uint8_t* p, size_t n) {
+                if (G.tun_router) G.tun_router->handle_ip_packet(p, n);
+            };
+        }
+        bool tun_ok = G.wintun->start(
+            G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
+            G.cfg.proxy_port, G.cfg.auto_firewall,
+            enable_global, uplink.if_index, uplink.gw_ip, std::move(cb));
+
+        if (tun_ok && enable_global && G.tun_router) {
+            G.tun_router->start(G.cfg, phys_ip, uplink.if_index, [](const uint8_t* p, size_t n) {
+                return G.wintun && G.wintun->send_packet(p, n);
+            });
+        } else if (!tun_ok && enable_global) {
+            log_err("ENGINE", "Wintun adapter failed to start — Global Wintun TUN DPI routing inactive.");
+            G.tun_router.reset();
+        }
     }
 
-    if (G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "global-windivert") {
-        G.windivert = std::make_unique<WinDivertGlobalEngine>();
-        G.windivert->start(G.app_dir, G.cfg);
+    if (enable_proxy) {
+        G.proxy = std::make_unique<MixedProxyServer>();
+        G.proxy->start(G.cfg, G.cfg.adapter_ip, phys_ip, uplink.if_index);
     }
 
     G.running = true;
-    log_info("ENGINE", "[START] Engine READY. Proxifier endpoint=" + G.cfg.adapter_ip + ":" +
-                       std::to_string(G.cfg.proxy_port) + " | Global WinDivert=" +
-                       std::string(G.windivert && G.windivert->is_active() ? "ACTIVE" : "OFF"));
+    bool global_on = G.tun_router && G.wintun && G.wintun->has_global_routes();
+    log_info("ENGINE", "[START] Engine READY. Global Wintun TUN=" + std::string(global_on ? "ACTIVE" : "OFF") +
+                       " | Proxifier endpoint=" + G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port));
     update_status_bar();
     return true;
 }
 
 void stop_engine() {
-    if (!G.running.load() && !G.windivert && !G.proxy && !G.wintun) return;
-    log_info("ENGINE", "[STOP] Stopping SingGreenRouter engine (WinDivert + Proxy + Wintun)...");
+    if (!G.running.load() && !G.tun_router && !G.proxy && !G.wintun) return;
+    log_info("ENGINE", "[STOP] Stopping SingGreenRouter engine (TUN Router + Proxy + Wintun Routes/Adapter)...");
     G.running = false;
-    if (G.windivert) { G.windivert->stop(); G.windivert.reset(); }
-    if (G.proxy)     { G.proxy->stop();     G.proxy.reset(); }
-    if (G.wintun)    { G.wintun->stop();    G.wintun.reset(); }
+    if (G.tun_router) { G.tun_router->stop(); G.tun_router.reset(); }
+    if (G.proxy)      { G.proxy->stop();      G.proxy.reset(); }
+    if (G.wintun)     { G.wintun->stop();     G.wintun.reset(); }
     if (G.engine_mutex) { ReleaseMutex(G.engine_mutex); CloseHandle(G.engine_mutex); G.engine_mutex = nullptr; }
-    log_info("ENGINE", "[STOP] Engine fully stopped. OS networking is 100% clean (System Proxy & OS DNS untouched).");
+    log_info("ENGINE", "[STOP] Engine fully stopped. OS networking is 100% clean (System Proxy & Physical DNS untouched).");
     update_status_bar();
 }
 
 void run_nyaa_diagnostic() {
     std::string proxy_ep = "127.0.0.1:" + std::to_string(G.cfg.proxy_port);
-    log_info("DIAG", "[START] Testing https://nyaa.si (1) Direct Global WinDivert+DoH AND (2) Proxifier Mixed Proxy " + proxy_ep + "...");
+    log_info("DIAG", "[START] Testing https://nyaa.si (1) Direct Global Wintun TUN+DoH AND (2) Proxifier Mixed Proxy " + proxy_ep + "...");
     std::thread([proxy_ep]() {
         auto probe = [](const char* label, DWORD access_type, const std::wstring& proxy_w) {
-            HINTERNET hS = WinHttpOpen(L"SingGreenDiag/3.2", access_type,
+            HINTERNET hS = WinHttpOpen(L"SingGreenDiag/3.3", access_type,
                                        proxy_w.empty() ? WINHTTP_NO_PROXY_NAME : proxy_w.c_str(),
                                        WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", std::string(label) + ": WinHttpOpen failed."); return; }
@@ -250,7 +313,7 @@ void run_nyaa_diagnostic() {
             if (hC) WinHttpCloseHandle(hC);
             WinHttpCloseHandle(hS);
         };
-        probe("Direct (Global WinDivert+DoH)", WINHTTP_ACCESS_TYPE_NO_PROXY, L"");
+        probe("Direct (Global Wintun TUN+DoH)", WINHTTP_ACCESS_TYPE_NO_PROXY, L"");
         std::wstring pw(proxy_ep.begin(), proxy_ep.end());
         probe("Proxifier Mixed Proxy", WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw);
     }).detach();
@@ -326,10 +389,9 @@ void refresh_binary_status() {
     auto ok = [&](const char* f) {
         return std::filesystem::is_regular_file(G.app_dir / "bin" / f) ? "OK" : "MISSING";
     };
-    std::string st = std::string("wintun.dll: ") + ok("wintun.dll") +
-                     "   |   WinDivert.dll: " + ok("WinDivert.dll") +
-                     "   |   WinDivert64.sys: " + ok("WinDivert64.sys") +
-                     "   |   nssm.exe: " + ok("nssm.exe");
+    std::string st = std::string("wintun.dll (REQUIRED): ") + ok("wintun.dll") +
+                     "   |   nssm.exe (Optional Service): " + ok("nssm.exe") +
+                     "   |   WinDivert: Not Required in v3.3.0";
     set_ctrl_text(G.panel_settings, ID_LBL_BIN_STATUS, st);
 }
 
@@ -434,9 +496,9 @@ void build_panels(HWND parent) {
     // --- Config Panel ---
     int y = 16;
     make_lbl(G.panel_config, L"Routing Mode (Zero System Proxy):", 18, y + 3, 240, 22);
-    HWND cmb_mode = make_cmb(G.panel_config, 265, y, 260, 120, ID_CMB_MODE);
-    SendMessageW(cmb_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hybrid (Global WinDivert + Proxifier Wintun)"));
-    SendMessageW(cmb_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Global Kernel Only (WinDivert + DoH)"));
+    HWND cmb_mode = make_cmb(G.panel_config, 265, y, 340, 120, ID_CMB_MODE);
+    SendMessageW(cmb_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hybrid (Global Wintun TUN + Proxifier Mixed Proxy)"));
+    SendMessageW(cmb_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Global Wintun TUN Only (All Apps Direct + DoH)"));
     SendMessageW(cmb_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Proxifier Wintun Adapter Only"));
 
     y += 38;
@@ -468,12 +530,12 @@ void build_panels(HWND parent) {
     make_edit(G.panel_config, 630, y, 70, 24, ID_ED_WD_TTL);
 
     y += 46;
-    make_chk(G.panel_config, L"WinDivert Global TCP/443 (HTTPS)", 18, y, 245, 22, ID_CHK_WD_HTTPS);
-    make_chk(G.panel_config, L"WinDivert Global TCP/80 (HTTP)", 275, y, 235, 22, ID_CHK_WD_HTTP);
-    make_chk(G.panel_config, L"Transparent UDP/53 -> DoH (Zero OS DNS)", 520, y, 320, 22, ID_CHK_WD_DOH);
+    make_chk(G.panel_config, L"Global TUN TCP/443 (HTTPS + QUIC Fallback)", 18, y, 290, 22, ID_CHK_WD_HTTPS);
+    make_chk(G.panel_config, L"Global TUN TCP/80 (HTTP)", 320, y, 200, 22, ID_CHK_WD_HTTP);
+    make_chk(G.panel_config, L"Transparent UDP/53 -> DoH (Zero Phys DNS)", 530, y, 330, 22, ID_CHK_WD_DOH);
 
     y += 32;
-    make_chk(G.panel_config, L"TCP Out-of-Order Disorder Desync", 18, y, 260, 22, ID_CHK_WD_DISORDER);
+    make_chk(G.panel_config, L"Legacy Disorder Flag (Unused in Pure Wintun TUN)", 18, y, 350, 22, ID_CHK_WD_DISORDER);
 
     y += 44;
     make_lbl(G.panel_config, L"DNS Mode:", 18, y + 3, 85, 22);
@@ -648,7 +710,6 @@ LRESULT CALLBACK MainWndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void enable_dark_titlebar(HWND hw) {
-    // Load dwmapi.dll dynamically so we have zero static dependency on optional DWM exports
     HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
     if (!hDwm) return;
     using FnDwmSetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
@@ -705,7 +766,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd_main = CreateWindowExW(
         0, wc.lpszClassName,
-        L"SingGreenRouter C++ v3.2.3 — Global DPI Bypass & Proxifier Wintun Engine",
+        L"SingGreenRouter C++ v3.3.0 — Global Wintun TUN DPI Bypass & Proxifier Engine",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 976, 668,
         nullptr, nullptr, hInst, nullptr);
@@ -739,7 +800,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (G.hwnd_main) PostMessageW(G.hwnd_main, WM_APP_LOG, 0, 0);
     });
 
-    log_info("GUI", "[START] SingGreenRouter C++ v3.2.3 GUI initialized (TRACE disk log: " +
+    log_info("GUI", "[START] SingGreenRouter C++ v3.3.0 GUI initialized (TRACE disk log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd_main, nCmdShow);

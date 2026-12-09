@@ -1,6 +1,6 @@
 #pragma once
-// proxy_server.hpp — Mixed SOCKS5 / SOCKS4a / HTTP CONNECT Proxy Server bound to Wintun IP (10.77.0.1:10808)
-// with GreenTunnel v3 DPI splitting + RFC 8484 DoH resolution and physical-NIC outbound binding.
+// proxy_server.hpp — Mixed SOCKS5 / SOCKS4a / HTTP CONNECT Proxy Server bound to 0.0.0.0:10808
+// with GreenTunnel v3 DPI splitting + RFC 8484 DoH resolution and physical-NIC IP_UNICAST_IF binding.
 
 #ifdef _WIN32
 
@@ -21,16 +21,23 @@
 #include "dpi_engine.hpp"
 #include "trace_logger.hpp"
 
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 31
+#endif
+
 namespace sgr {
 
 class MixedProxyServer {
 public:
     ~MixedProxyServer() { stop(); }
 
-    bool start(const AppConfig& cfg, const std::string& bind_ip, const std::string& outbound_ip) {
+    bool start(const AppConfig& cfg, const std::string& bind_ip, const std::string& outbound_ip,
+               uint32_t phys_ifidx = 0) {
+        (void)bind_ip;
         stop();
         cfg_ = cfg;
         outbound_ip_ = outbound_ip;
+        phys_ifidx_ = phys_ifidx;
         dns_ = std::make_unique<EncryptedDnsResolver>(
             cfg.doh_primary, cfg.doh_fallback, cfg.strict_encrypted_dns,
             static_cast<size_t>(cfg.dns_cache_size));
@@ -63,7 +70,8 @@ public:
         running_ = true;
         accept_thread_ = std::thread(&MixedProxyServer::accept_loop, this);
         log_info("INBOUND", "Mixed Inbound (SOCKS5 + SOCKS4a + HTTP/HTTPS) listening on " +
-                            listen_addr + ":" + std::to_string(cfg.proxy_port));
+                            listen_addr + ":" + std::to_string(cfg.proxy_port) +
+                            " (phys_if=" + std::to_string(phys_ifidx_) + ")");
         return true;
     }
 
@@ -126,6 +134,10 @@ private:
         int nodelay = 1;
         setsockopt(up, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
+        if (phys_ifidx_ != 0) {
+            DWORD if_net = htonl(phys_ifidx_);
+            setsockopt(up, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&if_net), sizeof(if_net));
+        }
         if (!outbound_ip_.empty() && outbound_ip_ != "auto") {
             sockaddr_in local{};
             local.sin_family = AF_INET;
@@ -336,6 +348,7 @@ private:
 
     AppConfig cfg_;
     std::string outbound_ip_;
+    uint32_t phys_ifidx_ = 0;
     std::unique_ptr<EncryptedDnsResolver> dns_;
     SOCKET listen_sock_ = INVALID_SOCKET;
     std::atomic<bool> running_{false};

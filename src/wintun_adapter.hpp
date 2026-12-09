@@ -1,16 +1,24 @@
 #pragma once
-// wintun_adapter.hpp — Wintun virtual adapter lifecycle for Proxifier exclusive routing.
-// Zero OS DNS or System Proxy edits. Automatically tears down on stop/exit.
+// wintun_adapter.hpp — Wintun virtual adapter lifecycle for both Global L3 TUN DPI routing
+// and Proxifier exclusive routing.
+// Zero Windows System Proxy edits. Zero physical-NIC DNS edits. Automatically tears down on stop/exit.
 
 #ifdef _WIN32
 
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <windows.h>
 
 #include "trace_logger.hpp"
@@ -19,13 +27,17 @@ namespace sgr {
 
 class WintunAdapter {
 public:
-    using FnCreateAdapter = HANDLE(WINAPI*)(const wchar_t*, const wchar_t*, const GUID*);
-    using FnCloseAdapter  = void(WINAPI*)(HANDLE);
-    using FnStartSession  = HANDLE(WINAPI*)(HANDLE, DWORD);
-    using FnEndSession    = void(WINAPI*)(HANDLE);
-    using FnGetReadWaitEvent = HANDLE(WINAPI*)(HANDLE);
-    using FnReceivePacket = BYTE*(WINAPI*)(HANDLE, DWORD*);
+    using PacketCallback         = std::function<void(const uint8_t*, size_t)>;
+    using FnCreateAdapter        = HANDLE(WINAPI*)(const wchar_t*, const wchar_t*, const GUID*);
+    using FnCloseAdapter         = void(WINAPI*)(HANDLE);
+    using FnGetAdapterLUID       = void(WINAPI*)(HANDLE, NET_LUID*);
+    using FnStartSession         = HANDLE(WINAPI*)(HANDLE, DWORD);
+    using FnEndSession           = void(WINAPI*)(HANDLE);
+    using FnGetReadWaitEvent     = HANDLE(WINAPI*)(HANDLE);
+    using FnReceivePacket        = BYTE*(WINAPI*)(HANDLE, DWORD*);
     using FnReleaseReceivePacket = void(WINAPI*)(HANDLE, const BYTE*);
+    using FnAllocateSendPacket   = BYTE*(WINAPI*)(HANDLE, DWORD);
+    using FnSendPacket           = void(WINAPI*)(HANDLE, const BYTE*);
 
     ~WintunAdapter() { stop(); }
 
@@ -48,12 +60,39 @@ public:
         return static_cast<int>(code);
     }
 
+    static void flush_windows_dns_cache() {
+        HMODULE hDns = LoadLibraryW(L"dnsapi.dll");
+        if (!hDns) return;
+        using FnFlush = BOOL(WINAPI*)();
+        auto fn = reinterpret_cast<FnFlush>(GetProcAddress(hDns, "DnsFlushResolverCache"));
+        if (fn) {
+            BOOL ok = fn();
+            log_trace("WINTUN", std::string("DnsFlushResolverCache() -> ") + (ok ? "OK" : "FAIL"));
+        }
+        FreeLibrary(hDns);
+    }
+
+    static std::string compute_tun_gateway(const std::string& ip) {
+        in_addr a{};
+        if (inet_pton(AF_INET, ip.c_str(), &a) != 1) return "10.77.0.2";
+        uint8_t* b = reinterpret_cast<uint8_t*>(&a.s_addr);
+        b[3] = (b[3] < 254) ? static_cast<uint8_t>(b[3] + 1) : static_cast<uint8_t>(b[3] - 1);
+        char buf[32]{};
+        inet_ntop(AF_INET, &a, buf, sizeof(buf));
+        return buf;
+    }
+
     bool start(const std::filesystem::path& app_dir,
                const std::string& name, const std::string& ip, const std::string& mask,
-               int proxy_port, bool auto_firewall) {
+               int proxy_port, bool auto_firewall,
+               bool enable_global_tun = false,
+               uint32_t phys_ifidx = 0,
+               const std::string& phys_gw = "",
+               PacketCallback on_packet = nullptr) {
         stop();
         name_ = name.empty() ? "SingGreenRouter" : name;
         auto_fw_ = auto_firewall;
+        on_packet_ = std::move(on_packet);
 
         std::vector<std::filesystem::path> cands = {
             app_dir / "bin" / "wintun.dll",
@@ -65,7 +104,7 @@ public:
             if (std::filesystem::is_regular_file(c)) { dll_path = c; break; }
         }
         if (dll_path.empty()) {
-            log_warn("WINTUN", "wintun.dll not found in ./bin/ — Virtual adapter skipped (run setup_deps.ps1).");
+            log_err("WINTUN", "wintun.dll not found in ./bin/ — run setup_deps.ps1 first.");
             return false;
         }
 
@@ -76,15 +115,19 @@ public:
             return false;
         }
 
-        auto fnCreate  = reinterpret_cast<FnCreateAdapter>(GetProcAddress(mod_, "WintunCreateAdapter"));
-        fnClose_       = reinterpret_cast<FnCloseAdapter>(GetProcAddress(mod_, "WintunCloseAdapter"));
-        auto fnStart   = reinterpret_cast<FnStartSession>(GetProcAddress(mod_, "WintunStartSession"));
-        fnEnd_         = reinterpret_cast<FnEndSession>(GetProcAddress(mod_, "WintunEndSession"));
-        fnWaitEvent_   = reinterpret_cast<FnGetReadWaitEvent>(GetProcAddress(mod_, "WintunGetReadWaitEvent"));
-        fnRecv_        = reinterpret_cast<FnReceivePacket>(GetProcAddress(mod_, "WintunReceivePacket"));
-        fnRelease_     = reinterpret_cast<FnReleaseReceivePacket>(GetProcAddress(mod_, "WintunReleaseReceivePacket"));
+        auto fnCreate    = reinterpret_cast<FnCreateAdapter>(GetProcAddress(mod_, "WintunCreateAdapter"));
+        fnClose_         = reinterpret_cast<FnCloseAdapter>(GetProcAddress(mod_, "WintunCloseAdapter"));
+        auto fnGetLuid   = reinterpret_cast<FnGetAdapterLUID>(GetProcAddress(mod_, "WintunGetAdapterLUID"));
+        auto fnStart     = reinterpret_cast<FnStartSession>(GetProcAddress(mod_, "WintunStartSession"));
+        fnEnd_           = reinterpret_cast<FnEndSession>(GetProcAddress(mod_, "WintunEndSession"));
+        fnWaitEvent_     = reinterpret_cast<FnGetReadWaitEvent>(GetProcAddress(mod_, "WintunGetReadWaitEvent"));
+        fnRecv_          = reinterpret_cast<FnReceivePacket>(GetProcAddress(mod_, "WintunReceivePacket"));
+        fnRelease_       = reinterpret_cast<FnReleaseReceivePacket>(GetProcAddress(mod_, "WintunReleaseReceivePacket"));
+        fnAllocSend_     = reinterpret_cast<FnAllocateSendPacket>(GetProcAddress(mod_, "WintunAllocateSendPacket"));
+        fnSend_          = reinterpret_cast<FnSendPacket>(GetProcAddress(mod_, "WintunSendPacket"));
 
-        if (!fnCreate || !fnClose_ || !fnStart || !fnEnd_ || !fnWaitEvent_ || !fnRecv_ || !fnRelease_) {
+        if (!fnCreate || !fnClose_ || !fnGetLuid || !fnStart || !fnEnd_ ||
+            !fnWaitEvent_ || !fnRecv_ || !fnRelease_ || !fnAllocSend_ || !fnSend_) {
             log_err("WINTUN", "Failed to resolve Wintun exports.");
             stop();
             return false;
@@ -98,12 +141,20 @@ public:
             return false;
         }
 
+        NET_LUID luid{};
+        fnGetLuid(adapter_, &luid);
+        NET_IFINDEX idx = 0;
+        if (ConvertInterfaceLuidToIndex(&luid, &idx) == NO_ERROR) {
+            tun_ifidx_ = static_cast<uint32_t>(idx);
+        }
+
         int rc_dad = run_hidden("netsh interface ipv4 set interface \"" + name_ + "\" dadtransmits=0 store=active");
         log_trace("WINTUN", "netsh dadtransmits=0 rc=" + std::to_string(rc_dad));
         int rc_ip = run_hidden("netsh interface ipv4 set address name=\"" + name_ +
                                "\" static " + ip + " " + mask + " store=active");
         log_trace("WINTUN", "netsh set address rc=" + std::to_string(rc_ip));
-        log_info("WINTUN", "Virtual adapter '" + name_ + "' is UP at " + ip + "/" + mask);
+        log_info("WINTUN", "Virtual adapter '" + name_ + "' is UP at " + ip + "/" + mask +
+                           " (ifIndex=" + std::to_string(tun_ifidx_) + ")");
 
         if (auto_fw_) {
             int rc_fw = run_hidden(
@@ -122,11 +173,72 @@ public:
 
         running_ = true;
         drain_thread_ = std::thread(&WintunAdapter::drain_loop, this);
+
+        if (enable_global_tun && tun_ifidx_ != 0) {
+            std::string tun_gw = compute_tun_gateway(ip);
+            run_hidden("netsh interface ipv4 set interface \"" + name_ + "\" metric=5 mtu=1500 store=active");
+            // Configure ephemeral Wintun adapter's own DNS to tun_gw (never touches physical NIC DNS!)
+            int rc_dns = run_hidden("netsh interface ipv4 set dnsservers name=\"" + name_ +
+                                    "\" static " + tun_gw + " primary validate=no");
+            log_trace("WINTUN", "Ephemeral TUN DNS=" + tun_gw + " rc=" + std::to_string(rc_dns));
+
+            // Add ephemeral /32 bypass routes for DoH upstream resolvers via physical NIC
+            if (phys_ifidx != 0 && !phys_gw.empty()) {
+                for (const char* doh_ip : {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"}) {
+                    int rc = run_hidden("route add " + std::string(doh_ip) + " mask 255.255.255.255 " +
+                                        phys_gw + " metric 1 if " + std::to_string(phys_ifidx));
+                    if (rc == 0) bypass_routes_.emplace_back(doh_ip);
+                }
+            }
+
+            // Add ephemeral split-default routes (0.0.0.0/1 + 128.0.0.0/1) — auto-vanish when Wintun closes
+            int r1 = run_hidden("route add 0.0.0.0 mask 128.0.0.0 " + tun_gw +
+                                " metric 5 if " + std::to_string(tun_ifidx_));
+            int r2 = run_hidden("route add 128.0.0.0 mask 128.0.0.0 " + tun_gw +
+                                " metric 5 if " + std::to_string(tun_ifidx_));
+            global_routes_added_ = true;
+            flush_windows_dns_cache();
+            log_info("WINTUN", "Global L3 TUN routes ACTIVE (0.0.0.0/1 rc=" + std::to_string(r1) +
+                               ", 128.0.0.0/1 rc=" + std::to_string(r2) + ", gw=" + tun_gw +
+                               ", DoH bypass=" + std::to_string(bypass_routes_.size()) + ")");
+        }
         return true;
+    }
+
+    bool send_packet(const uint8_t* data, size_t len) {
+        if (!running_.load() || !session_ || !fnAllocSend_ || !fnSend_ || !data || len == 0 || len > 65535) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(send_mu_);
+        if (!running_.load() || !session_) return false;
+        for (int tries = 0; tries < 5; ++tries) {
+            BYTE* buf = fnAllocSend_(session_, static_cast<DWORD>(len));
+            if (buf) {
+                std::memcpy(buf, data, len);
+                fnSend_(session_, buf);
+                return true;
+            }
+            if (GetLastError() == ERROR_BUFFER_OVERFLOW) {
+                Sleep(1);
+                continue;
+            }
+            return false;
+        }
+        return false;
     }
 
     void stop() {
         running_ = false;
+        if (global_routes_added_) {
+            run_hidden("route delete 0.0.0.0 mask 128.0.0.0");
+            run_hidden("route delete 128.0.0.0 mask 128.0.0.0");
+            for (const auto& bip : bypass_routes_) {
+                run_hidden("route delete " + bip + " mask 255.255.255.255");
+            }
+            bypass_routes_.clear();
+            global_routes_added_ = false;
+            log_info("WINTUN", "Removed all ephemeral TUN split-default & DoH bypass routes.");
+        }
         if (session_ && fnEnd_) {
             fnEnd_(session_);
             session_ = nullptr;
@@ -135,6 +247,7 @@ public:
         if (adapter_ && fnClose_) {
             fnClose_(adapter_);
             adapter_ = nullptr;
+            flush_windows_dns_cache();
             log_info("WINTUN", "Virtual adapter '" + name_ + "' closed and removed.");
         }
         if (auto_fw_) {
@@ -145,9 +258,13 @@ public:
             FreeLibrary(mod_);
             mod_ = nullptr;
         }
+        tun_ifidx_ = 0;
+        on_packet_ = nullptr;
     }
 
     bool is_up() const { return running_.load() && adapter_ != nullptr; }
+    bool has_global_routes() const { return global_routes_added_; }
+    uint32_t if_index() const { return tun_ifidx_; }
 
 private:
     void drain_loop() {
@@ -158,14 +275,17 @@ private:
             BYTE* pkt = fnRecv_(session_, &sz);
             if (pkt) {
                 ++pkt_num;
-                if (pkt_num <= 20 || (pkt_num % 100 == 0)) {
+                if (pkt_num <= 10 || (pkt_num % 500 == 0)) {
                     TraceLogger::instance().trace_io("WINTUN", 0, "L3_RX", sz,
                                                      "pkt#" + std::to_string(pkt_num), pkt, sz);
+                }
+                if (on_packet_) {
+                    on_packet_(pkt, static_cast<size_t>(sz));
                 }
                 fnRelease_(session_, pkt);
             } else {
                 if (GetLastError() == ERROR_NO_MORE_ITEMS) {
-                    WaitForSingleObject(ev, 100);
+                    WaitForSingleObject(ev, 50);
                 } else {
                     break;
                 }
@@ -175,6 +295,10 @@ private:
 
     std::string name_;
     bool auto_fw_ = false;
+    bool global_routes_added_ = false;
+    uint32_t tun_ifidx_ = 0;
+    std::vector<std::string> bypass_routes_;
+    PacketCallback on_packet_;
     HMODULE mod_ = nullptr;
     HANDLE adapter_ = nullptr;
     HANDLE session_ = nullptr;
@@ -183,6 +307,9 @@ private:
     FnGetReadWaitEvent fnWaitEvent_ = nullptr;
     FnReceivePacket fnRecv_ = nullptr;
     FnReleaseReceivePacket fnRelease_ = nullptr;
+    FnAllocateSendPacket fnAllocSend_ = nullptr;
+    FnSendPacket fnSend_ = nullptr;
+    std::mutex send_mu_;
     std::atomic<bool> running_{false};
     std::thread drain_thread_;
 };
