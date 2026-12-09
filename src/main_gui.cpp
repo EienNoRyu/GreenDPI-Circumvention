@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.0.3 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
+// main_gui.cpp — GreenTunnel Studio C++ v4.1.0 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
 // Exposes all GreenTunnel v3 options + crash-safe ephemeral System Proxy + Wintun Virtual Adapter for Proxifier + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "adapter_bridge.hpp"
+#include "wintun_l3_bridge.hpp"
 #include "config.hpp"
 #include "dns_resolver.hpp"
 #include "dpi_engine.hpp"
@@ -114,6 +115,7 @@ struct AppState {
 
     std::unique_ptr<WintunAdapter> wintun;
     std::unique_ptr<AdapterBridge> bridge;
+    std::unique_ptr<WintunL3Bridge> l3_bridge;
     std::unique_ptr<MixedProxyServer> proxy;
     SystemProxyManager sys_proxy;
     HANDLE engine_mutex = nullptr;
@@ -283,7 +285,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.0.3 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.1.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, tls_records=" +
                        std::string(G.cfg.tls_records ? "ON" : "OFF") + ", sys_proxy=" +
                        std::string(G.cfg.system_proxy ? "ON" : "OFF") + ", wintun=" +
@@ -294,11 +296,16 @@ bool start_engine() {
     log_info("ENGINE", "Physical uplink: ifIndex=" + std::to_string(up.if_index) +
                        " local=" + (phys_ip.empty() ? "auto" : phys_ip));
 
-    // 1. Optional Wintun Virtual Adapter (for Proxifier — clean NIC only, no split-default hijack!)
+    // 1. Optional Wintun Virtual Adapter (for Proxifier — L3 ring bridged to GreenTunnel Core!)
+    std::string tun_gw = WintunAdapter::compute_tun_gateway(G.cfg.adapter_ip);
     if (G.cfg.adapter_enabled) {
         G.wintun = std::make_unique<WintunAdapter>();
+        G.l3_bridge = std::make_unique<WintunL3Bridge>();
         G.wintun->start(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
-                        G.cfg.proxy_port, G.cfg.auto_firewall, false, 0, "", nullptr);
+                        G.cfg.proxy_port, G.cfg.auto_firewall, false, 0, "",
+                        [](const uint8_t* p, size_t n) {
+                            if (G.l3_bridge) G.l3_bridge->handle_ip_packet(p, n);
+                        });
     }
 
     // 2. Start GreenTunnel v3 Core Engine on 127.0.0.1:<port>
@@ -309,8 +316,13 @@ bool start_engine() {
         return false;
     }
 
-    // 2b. Start explicit Adapter Bridge: adapter_ip:<port> -> 127.0.0.1:<port> (GreenTunnel)
+    // 2b. Start Wintun L3 Ring Bridge: tun_gw (10.77.0.2:<port>) -> 127.0.0.1:<port> (GreenTunnel)
     if (G.cfg.adapter_enabled && G.wintun && G.wintun->is_up()) {
+        if (G.l3_bridge) {
+            G.l3_bridge->start(tun_gw, G.cfg.proxy_port, [](const uint8_t* p, size_t n) {
+                return G.wintun && G.wintun->send_packet(p, n);
+            });
+        }
         G.bridge = std::make_unique<AdapterBridge>();
         G.bridge->start(G.cfg.adapter_ip, G.cfg.proxy_port, "127.0.0.1");
     }
@@ -322,7 +334,7 @@ bool start_engine() {
 
     G.running = true;
     log_info("ENGINE", "[START] GreenTunnel Studio READY | Proxy=127.0.0.1:" + std::to_string(G.cfg.proxy_port) +
-                       " | Proxifier=" + G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port));
+                       " | Proxifier=" + tun_gw + ":" + std::to_string(G.cfg.proxy_port));
     if (G.hwnd) InvalidateRect(G.hwnd, nullptr, FALSE);
     return true;
 }
@@ -332,6 +344,7 @@ void stop_engine() {
     log_info("ENGINE", "[STOP] Stopping GreenTunnel Studio (restoring System Proxy + stopping Engine + closing Wintun)...");
     G.running = false;
     G.sys_proxy.restore();
+    if (G.l3_bridge) { G.l3_bridge->stop(); G.l3_bridge.reset(); }
     if (G.bridge) { G.bridge->stop(); G.bridge.reset(); }
     if (G.proxy)  { G.proxy->stop();  G.proxy.reset(); }
     if (G.wintun) { G.wintun->stop(); G.wintun.reset(); }
@@ -342,13 +355,13 @@ void stop_engine() {
 
 void run_nyaa_test() {
     std::string loop_ep = "127.0.0.1:" + std::to_string(G.cfg.proxy_port);
-    std::string adap_ep = G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port);
+    std::string adap_ep = WintunAdapter::compute_tun_gateway(G.cfg.adapter_ip) + ":" + std::to_string(G.cfg.proxy_port);
     bool adap_on = G.wintun && G.wintun->is_up();
     log_info("DIAG", "[START] Testing https://nyaa.si via Loopback (" + loop_ep + ") AND Wintun Adapter (" + adap_ep + ")...");
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.0.3", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.1.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -492,7 +505,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.0.3", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.1.0", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Iconic Glowing GreenTunnel Power Orb
@@ -631,10 +644,10 @@ void render_window(HDC hdc, int w, int h) {
         std::wstring guide =
             L"GreenTunnel Studio runs a dual-protocol Mixed Inbound (HTTP/HTTPS CONNECT + SOCKS5)\n"
             L"on BOTH loopback (127.0.0.1:" + to_w(std::to_string(G.cfg.proxy_port)) +
-            L") and the Wintun adapter (" + to_w(G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port)) + L").\n\n"
+            L") and the Wintun adapter (" + to_w(WintunAdapter::compute_tun_gateway(G.cfg.adapter_ip) + ":" + std::to_string(G.cfg.proxy_port)) + L").\n\n"
             L"\u2022 Browsers (Brave, Chrome, Edge, Firefox): Covered automatically when System Proxy is ON.\n"
             L"\u2022 Proxifier Apps (qBittorrent, Taiga, mpv, games): Add SOCKS5 or HTTPS Proxy at " +
-            to_w(G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port)) + L".";
+            to_w(WintunAdapter::compute_tun_gateway(G.cfg.adapter_ip) + ":" + std::to_string(G.cfg.proxy_port)) + L".";
         g.DrawString(guide.c_str(), -1, &fb, RectF(290, 370, 646, 140), nullptr, &tb);
 
     } else if (G.active_tab == 2) {
@@ -975,7 +988,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.0.3 in --headless service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.1.0 in --headless service mode.");
         start_engine();
         while (G.running.load()) Sleep(500);
         stop_engine();
@@ -1005,7 +1018,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.0.3 — DPI Bypass & Wintun Proxifier Adapter",
+        L"GreenTunnel Studio C++ v4.1.0 — DPI Bypass & Wintun Proxifier Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1026,7 +1039,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     });
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.0.3 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.1.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd, nCmdShow);
