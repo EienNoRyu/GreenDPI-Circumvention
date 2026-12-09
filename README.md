@@ -1,23 +1,31 @@
-# GreenDPI-Circumvention — Archived Older Versions (`old-versions`)
-Discrete source-code snapshots of previous versions (binaries and secrets stripped). The latest active source code lives on the default branch.
+# `GreenDPI-Circumvention` — Archived Versions & Live Interactive Diff Index
 
-| Version Folder | Source Files |
-|---|---|
-| `v3.2.1/` | 15 |
-| `v3.2.2/` | 15 |
-| `v3.2.3/` | 15 |
-| `v3.3.0/` | 14 |
-| `v3.3.1/` | 16 |
-| `v4.0.0/` | 18 |
-| `v4.0.1/` | 18 |
-| `v4.0.2/` | 18 |
-| `v4.0.3/` | 19 |
-| `v4.1.0/` | 20 |
-| `v4.2.0/` | 20 |
-| `v4.2.1/` | 20 |
-| `v4.3.0/` | 20 |
-| `v4.4.0/` | 20 |
-| `v4.5.0/` | 20 |
-| `v4.6.0/` | 21 |
-| `v4.7.0/` | 23 |
-| `v4.8.0/` | 26 |
+This orphan branch (`old-versions`) stores clean, source-only snapshots of every prior version in discrete `<version>/` folders, while [`Master`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/Master) projects **only the latest version** (`v4.8.1`).
+
+Every archived version is also anchored chronologically on [`version-timeline`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/version-timeline) via `history/<version>` tags (ending at `history/latest`), enabling **1-click native GitHub side-by-side diffs** both step-by-step and against the latest release.
+
+## Version Comparison Matrix (`18` Archived Versions -> `v4.8.1`)
+
+| Version | Browse Source | Diff vs. Previous | Diff vs. Latest | Delta vs. Latest |
+| :--- | :--- | :--- | :--- | :--- |
+| `v3.2.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v3.2.1) | — *(baseline)* | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.1..history/latest) | `35` files (`+7609` / `-823`) |
+| `v3.2.2` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v3.2.2) | [vs `v3.2.1`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.1..history/v3.2.2) (`2`f, `+7`/`-6`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.2..history/latest) | `35` files (`+7609` / `-824`) |
+| `v3.2.3` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v3.2.3) | [vs `v3.2.2`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.2..history/v3.2.3) (`5`f, `+72`/`-21`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.3..history/latest) | `34` files (`+7559` / `-825`) |
+| `v3.3.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v3.3.0) | [vs `v3.2.3`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.2.3..history/v3.3.0) (`6`f, `+1011`/`-107`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.3.0..history/latest) | `36` files (`+6969` / `-1139`) |
+| `v3.3.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v3.3.1) | [vs `v3.3.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.3.0..history/v3.3.1) (`3`f, `+33`/`-5`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.3.1..history/latest) | `35` files (`+6943` / `-1141`) |
+| `v4.0.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.0.0) | [vs `v3.3.1`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v3.3.1..history/v4.0.0) (`6`f, `+1399`/`-675`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.0..history/latest) | `34` files (`+5893` / `-815`) |
+| `v4.0.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.0.1) | [vs `v4.0.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.0..history/v4.0.1) (`3`f, `+136`/`-31`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.1..history/latest) | `34` files (`+5807` / `-834`) |
+| `v4.0.2` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.0.2) | [vs `v4.0.1`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.1..history/v4.0.2) (`3`f, `+60`/`-12`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.2..history/latest) | `34` files (`+5807` / `-882`) |
+| `v4.0.3` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.0.3) | [vs `v4.0.2`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.2..history/v4.0.3) (`5`f, `+219`/`-13`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.3..history/latest) | `34` files (`+5622` / `-903`) |
+| `v4.1.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.1.0) | [vs `v4.0.3`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.0.3..history/v4.1.0) (`3`f, `+462`/`-16`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.1.0..history/latest) | `34` files (`+5255` / `-982`) |
+| `v4.2.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.2.0) | [vs `v4.1.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.1.0..history/v4.2.0) (`3`f, `+60`/`-14`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.2.0..history/latest) | `34` files (`+5241` / `-1014`) |
+| `v4.2.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.2.1) | [vs `v4.2.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.2.0..history/v4.2.1) (`3`f, `+200`/`-106`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.2.1..history/latest) | `34` files (`+5054` / `-921`) |
+| `v4.3.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.3.0) | [vs `v4.2.1`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.2.1..history/v4.3.0) (`4`f, `+452`/`-321`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.3.0..history/latest) | `34` files (`+4755` / `-753`) |
+| `v4.4.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.4.0) | [vs `v4.3.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.3.0..history/v4.4.0) (`4`f, `+220`/`-96`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.4.0..history/latest) | `34` files (`+4619` / `-741`) |
+| `v4.5.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.5.0) | [vs `v4.4.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.4.0..history/v4.5.0) (`4`f, `+131`/`-45`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.5.0..history/latest) | `32` files (`+4500` / `-708`) |
+| `v4.6.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.6.0) | [vs `v4.5.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.5.0..history/v4.6.0) (`3`f, `+218`/`-113`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.6.0..history/latest) | `31` files (`+4310` / `-623`) |
+| `v4.7.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.7.0) | [vs `v4.6.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.6.0..history/v4.7.0) (`6`f, `+1033`/`-26`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.7.0..history/latest) | `27` files (`+3289` / `-609`) |
+| `v4.8.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/tree/old-versions/v4.8.0) | [vs `v4.7.0`](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.7.0..history/v4.8.0) (`13`f, `+1920`/`-588`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/compare/history/v4.8.0..history/latest) | `19` files (`+1410` / `-62`) |
+
+---
+*Managed automatically under the Control Division Hybrid Version-Timeline Standard (`old-versions` + `version-timeline` + `history/<ver>` tags).*
