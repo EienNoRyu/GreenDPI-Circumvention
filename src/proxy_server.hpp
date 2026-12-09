@@ -1,6 +1,6 @@
 #pragma once
-// proxy_server.hpp — Mixed SOCKS5 / SOCKS4a / HTTP CONNECT Proxy Server bound to 0.0.0.0:10808
-// with GreenTunnel v3 DPI splitting + RFC 8484 DoH resolution and physical-NIC IP_UNICAST_IF binding.
+// proxy_server.hpp — GreenTunnel v3 Native C++20 Engine (HTTP/HTTPS CONNECT + SOCKS5 Mixed Inbound)
+// with live TX/RX/Connection telemetry, 40B ClientHello fragmentation, RFC 8484 DoH, and physical-NIC binding.
 
 #ifdef _WIN32
 
@@ -27,17 +27,25 @@
 
 namespace sgr {
 
+struct ProxyStats {
+    std::atomic<uint64_t> tx_bytes{0};
+    std::atomic<uint64_t> rx_bytes{0};
+    std::atomic<uint64_t> active_conns{0};
+    std::atomic<uint64_t> total_conns{0};
+    void reset() { tx_bytes = 0; rx_bytes = 0; active_conns = 0; total_conns = 0; }
+};
+
 class MixedProxyServer {
 public:
     ~MixedProxyServer() { stop(); }
 
     bool start(const AppConfig& cfg, const std::string& bind_ip, const std::string& outbound_ip,
                uint32_t phys_ifidx = 0) {
-        (void)bind_ip;
         stop();
         cfg_ = cfg;
         outbound_ip_ = outbound_ip;
         phys_ifidx_ = phys_ifidx;
+        stats_.reset();
         dns_ = std::make_unique<EncryptedDnsResolver>(
             cfg.doh_primary, cfg.doh_fallback, cfg.strict_encrypted_dns,
             static_cast<size_t>(cfg.dns_cache_size));
@@ -53,13 +61,15 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(cfg.proxy_port));
-        std::string listen_addr = "0.0.0.0";  // Bind all local interfaces (127.0.0.1 + Wintun IP)
+        // Bind 0.0.0.0 when adapter or allow_lan is enabled so BOTH 127.0.0.1:<port> AND 10.77.0.1:<port> work!
+        std::string listen_addr = (cfg.adapter_enabled || cfg.allow_lan || bind_ip == "0.0.0.0")
+            ? "0.0.0.0" : (bind_ip.empty() ? "127.0.0.1" : bind_ip);
         if (inet_pton(AF_INET, listen_addr.c_str(), &addr.sin_addr) != 1) {
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
         }
 
         if (bind(listen_sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-            listen(listen_sock_, 128) == SOCKET_ERROR) {
+            listen(listen_sock_, 256) == SOCKET_ERROR) {
             log_err("INBOUND", "bind/listen failed on " + listen_addr + ":" + std::to_string(cfg.proxy_port) +
                                " err=" + std::to_string(WSAGetLastError()));
             closesocket(listen_sock_);
@@ -69,9 +79,10 @@ public:
 
         running_ = true;
         accept_thread_ = std::thread(&MixedProxyServer::accept_loop, this);
-        log_info("INBOUND", "Mixed Inbound (SOCKS5 + SOCKS4a + HTTP/HTTPS) listening on " +
-                            listen_addr + ":" + std::to_string(cfg.proxy_port) +
-                            " (phys_if=" + std::to_string(phys_ifidx_) + ")");
+        log_info("GREENTUNNEL", "GreenTunnel v3 Engine listening on " + listen_addr + ":" +
+                                std::to_string(cfg.proxy_port) + " (HTTP/HTTPS CONNECT + SOCKS5, frag=" +
+                                std::to_string(cfg.fragment_size) + "B, tls_records=" +
+                                std::string(cfg.tls_records ? "ON" : "OFF") + ", dns=" + cfg.dns_mode + ")");
         return true;
     }
 
@@ -86,6 +97,7 @@ public:
     }
 
     bool is_running() const { return running_.load(); }
+    const ProxyStats& stats() const { return stats_; }
 
 private:
     static bool send_all(SOCKET s, const uint8_t* data, size_t len) {
@@ -112,10 +124,11 @@ private:
         std::string ip = host;
         in_addr tmp{};
         if (inet_pton(AF_INET, host.c_str(), &tmp) != 1) {
-            if (cfg_.dns_mode == "doh" && dns_) {
+            if ((cfg_.dns_mode == "doh" || cfg_.dns_mode == "dot") && dns_) {
                 ip = dns_->resolve_ipv4(host, cid);
             }
-            if (ip.empty() || inet_pton(AF_INET, ip.c_str(), &tmp) != 1) {
+            if ((ip.empty() || inet_pton(AF_INET, ip.c_str(), &tmp) != 1) &&
+                (!cfg_.strict_encrypted_dns || cfg_.dns_mode == "plain")) {
                 addrinfo hints{}, *res = nullptr;
                 hints.ai_family = AF_INET;
                 hints.ai_socktype = SOCK_STREAM;
@@ -133,6 +146,9 @@ private:
         if (up == INVALID_SOCKET) return INVALID_SOCKET;
         int nodelay = 1;
         setsockopt(up, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        DWORD tv = 15000;
+        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 
         if (phys_ifidx_ != 0) {
             DWORD if_net = htonl(phys_ifidx_);
@@ -154,6 +170,8 @@ private:
             closesocket(up);
             return INVALID_SOCKET;
         }
+        DWORD zero_tv = 0;
+        setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zero_tv), sizeof(zero_tv));
         log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Connected upstream " + host +
                            " (" + ip + "):" + std::to_string(port));
         return up;
@@ -165,6 +183,7 @@ private:
                                                     cfg_.fragment_size, cfg_.tls_records, cfg_.sni_midpoint_split);
             for (size_t i = 0; i < frags.size(); ++i) {
                 if (!send_all(upstream, frags[i].data(), frags[i].size())) return false;
+                stats_.tx_bytes.fetch_add(frags[i].size(), std::memory_order_relaxed);
                 if (i + 1 < frags.size() && cfg_.fragment_delay_ms > 0) {
                     Sleep(static_cast<DWORD>(cfg_.fragment_delay_ms));
                 }
@@ -186,18 +205,13 @@ private:
             first_done = true;
         }
 
-        std::thread t_down([client, upstream, cid]() {
+        std::thread t_down([this, client, upstream, cid]() {
             std::vector<uint8_t> buf(16384);
             bool logged_first = false;
             while (true) {
                 int n = recv(upstream, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-                if (n <= 0) {
-                    if (!logged_first) {
-                        log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Upstream closed/reset before RX (n=" +
-                                           std::to_string(n) + " wsa=" + std::to_string(WSAGetLastError()) + ")");
-                    }
-                    break;
-                }
+                if (n <= 0) break;
+                stats_.rx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
                 if (!logged_first) {
                     logged_first = true;
                     TraceLogger::instance().trace_io("PROXY", cid, "UP_RX", static_cast<size_t>(n),
@@ -217,6 +231,7 @@ private:
                 if (!send_first(buf.data(), static_cast<size_t>(n))) break;
             } else {
                 if (!send_all(upstream, buf.data(), static_cast<size_t>(n))) break;
+                stats_.tx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
             }
         }
         shutdown(upstream, SD_SEND);
@@ -224,12 +239,20 @@ private:
     }
 
     void handle_client(SOCKET c, uint64_t cid) {
-        log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Accepted inbound proxy connection");
+        struct ConnGuard {
+            ProxyStats& st;
+            ConnGuard(ProxyStats& s) : st(s) {
+                st.active_conns.fetch_add(1, std::memory_order_relaxed);
+                st.total_conns.fetch_add(1, std::memory_order_relaxed);
+            }
+            ~ConnGuard() { st.active_conns.fetch_sub(1, std::memory_order_relaxed); }
+        } guard{stats_};
+
         uint8_t b0 = 0;
         if (recv(c, reinterpret_cast<char*>(&b0), 1, 0) != 1) { closesocket(c); return; }
 
         if (b0 == 0x05) {
-            // SOCKS5
+            // SOCKS5 (for Proxifier / non-HTTP apps)
             uint8_t nmethods = 0;
             if (!recv_exact(c, &nmethods, 1)) { closesocket(c); return; }
             std::vector<uint8_t> methods(nmethods);
@@ -291,7 +314,7 @@ private:
             size_t col = target.rfind(':');
             if (col != std::string::npos) {
                 host = target.substr(0, col);
-                port = static_cast<uint16_t>(std::stoi(target.substr(col + 1)));
+                try { port = static_cast<uint16_t>(std::stoi(target.substr(col + 1))); } catch (...) {}
             }
             SOCKET up = connect_upstream(host, port, cid);
             if (up == INVALID_SOCKET) {
@@ -309,6 +332,13 @@ private:
             return;
         }
 
+        if (cfg_.https_only) {
+            const char* rej = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+            send_all(c, reinterpret_cast<const uint8_t*>(rej), std::strlen(rej));
+            closesocket(c);
+            return;
+        }
+
         // Plain HTTP proxy request
         std::string host;
         uint16_t port = 80;
@@ -319,7 +349,7 @@ private:
             host = trim_str(req.substr(hpos + 7, hend - (hpos + 7)));
             size_t col = host.rfind(':');
             if (col != std::string::npos) {
-                port = static_cast<uint16_t>(std::stoi(host.substr(col + 1)));
+                try { port = static_cast<uint16_t>(std::stoi(host.substr(col + 1))); } catch (...) {}
                 host = host.substr(0, col);
             }
         }
@@ -353,6 +383,7 @@ private:
     SOCKET listen_sock_ = INVALID_SOCKET;
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> conn_seq_{0};
+    ProxyStats stats_;
     std::thread accept_thread_;
 };
 
