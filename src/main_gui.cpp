@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.5.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.6.0
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -41,6 +41,7 @@
 #include "dns_resolver.hpp"
 #include "dpi_engine.hpp"
 #include "gui_renderer.hpp"
+#include "keeper_state.hpp"
 #include "nssm_manager.hpp"
 #include "proxy_server.hpp"
 #include "system_proxy.hpp"
@@ -58,8 +59,6 @@ constexpr int SIDEBAR_W = 250;
 
 enum {
     WM_APP_LOG = WM_APP + 1,
-    WM_APP_TRAY = WM_APP + 2,
-    ID_TRAY_OPEN = 3001, ID_TRAY_TOGGLE, ID_TRAY_DEL_ADAP, ID_TRAY_EXIT,
     TIMER_STATS = 1,
 
     // Tab 0 (GreenTunnel) native inputs
@@ -97,7 +96,7 @@ enum HitId {
     HIT_TGL_SNI_MID, HIT_TGL_STRICT_DNS, HIT_TGL_AUTO_ON, HIT_TGL_LOGIN,
 
     // Tab 1 (sing-box-style Adapter) pill toggles & manual lifecycle buttons
-    HIT_TGL_ADAPTER = 300, HIT_TGL_PERSIST, HIT_TGL_TRAY, HIT_TGL_AUTO_ROUTE, HIT_TGL_STRICT_ROUTE,
+    HIT_TGL_ADAPTER = 300, HIT_TGL_PERSIST, HIT_TGL_AUTO_ROUTE, HIT_TGL_STRICT_ROUTE,
     HIT_TGL_SNIFF, HIT_TGL_EP_NAT, HIT_TGL_FIREWALL, HIT_TGL_ALLOW_LAN,
     HIT_BTN_ADAP_CREATE = 320, HIT_BTN_ADAP_DELETE,
 
@@ -141,8 +140,6 @@ struct AppState {
     std::vector<HitRegion> hits;
     bool bin_wintun_ok = false;
     bool bin_nssm_ok = false;
-    bool tray_added = false;
-    bool force_exit = false;
 
     HFONT font_ui = nullptr;
     HFONT font_mono = nullptr;
@@ -326,7 +323,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.5.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.6.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
@@ -336,15 +333,24 @@ bool start_engine() {
     log_info("ENGINE", "Physical uplink: ifIndex=" + std::to_string(up.if_index) +
                        " local=" + (phys_ip.empty() ? "auto" : phys_ip));
 
-    // 1. Wintun Virtual Adapter (reuses existing persistent adapter without duplicates!)
+    // 1. Service 1 -> Service 2 coordination: check evidence file, auto-create/start Service 2 if absent!
+    std::string active_adapter_name = G.cfg.adapter_name;
+    std::string active_tunnel_type  = G.cfg.adapter_tunnel_type;
     std::string tun_gw = WintunAdapter::compute_tun_gateway(G.cfg.adapter_ip);
     if (G.cfg.adapter_enabled) {
+        if (G.cfg.adapter_persist) {
+            KeeperEvidence ev = KeeperCoordinator::ensure_keeper_running(G.app_dir, G.exe_path, G.cfg);
+            if (ev.valid) {
+                active_adapter_name = ev.adapter_name;
+                if (!ev.tunnel_type.empty()) active_tunnel_type = ev.tunnel_type;
+            }
+        }
         G.l3_bridge = std::make_unique<WintunL3Bridge>();
         G.tun_router = std::make_unique<WintunTunRouter>();
         in_addr gwa{}; inet_pton(AF_INET, tun_gw.c_str(), &gwa);
         uint32_t gw_net = gwa.s_addr;
         uint16_t pport = static_cast<uint16_t>(G.cfg.proxy_port);
-        G.wintun.start(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
+        G.wintun.start(G.app_dir, active_adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
                        G.cfg.proxy_port, G.cfg.auto_firewall,
                        G.cfg.adapter_auto_route, up.if_index, up.gw_ip,
                        [gw_net, pport](const uint8_t* p, size_t n) {
@@ -417,7 +423,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.5.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.6.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -535,7 +541,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.5", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.6", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Glowing Power Orb
@@ -649,18 +655,17 @@ void render_window(HDC hdc, int w, int h) {
         draw_toggle_switch(g, 290, 52, G.cfg.adapter_enabled, G.hover_id == HIT_TGL_ADAPTER, L"Enable Adapter");
         add_hit(HIT_TGL_ADAPTER, 290, 48, 175, 30);
 
-        draw_toggle_switch(g, 480, 52, G.cfg.adapter_persist, G.hover_id == HIT_TGL_PERSIST, L"Keep Greyed-Out When OFF");
-        add_hit(HIT_TGL_PERSIST, 480, 48, 245, 30);
+        draw_toggle_switch(g, 490, 52, G.cfg.adapter_persist, G.hover_id == HIT_TGL_PERSIST, L"Auto-Manage Permanent Adapter via Service 2");
+        add_hit(HIT_TGL_PERSIST, 490, 48, 430, 30);
 
-        draw_toggle_switch(g, 740, 52, G.cfg.close_to_tray, G.hover_id == HIT_TGL_TRAY, L"Close to Tray");
-        add_hit(HIT_TGL_TRAY, 740, 48, 180, 30);
-
-        // Row 2: Live Status Pill + Create/Attach & Delete Buttons
-        std::wstring st_txt = G.wintun.exists()
-            ? to_w("Adapter: " + std::string(G.wintun.is_up() ? "UP" : "IDLE") + " '" + G.wintun.adapter_name() +
-                   "' (ifIndex=" + std::to_string(G.wintun.if_index()) + ")")
-            : L"Adapter: NOT CREATED";
-        draw_status_pill(g, 290, 88, 336, 28, st_txt.c_str(), G.wintun.exists(), true);
+        // Row 2: Live Service-2 Evidence Status Pill + Create/Attach & Delete Buttons
+        KeeperEvidence kev = KeeperCoordinator::read_evidence(G.app_dir);
+        std::wstring st_txt = kev.valid
+            ? to_w("Service 2 Evidence: ACTIVE '" + kev.adapter_name + "' (PID " + std::to_string(kev.pid) + ")")
+            : (G.wintun.exists()
+                ? to_w("Adapter: LOCAL '" + G.wintun.adapter_name() + "' (ifIndex=" + std::to_string(G.wintun.if_index()) + ")")
+                : L"Service 2 Evidence: NOT RUNNING");
+        draw_status_pill(g, 290, 88, 336, 28, st_txt.c_str(), kev.valid || G.wintun.exists(), true);
 
         draw_pill_button(g, 640, 86, 150, 32, L"Create / Attach", true, G.hover_id == HIT_BTN_ADAP_CREATE);
         add_hit(HIT_BTN_ADAP_CREATE, 640, 86, 150, 32);
@@ -719,10 +724,9 @@ void render_window(HDC hdc, int w, int h) {
         Font fb(&ff, 8.8f, FontStyleRegular, UnitPoint);
         SolidBrush tb(rgba(203, 213, 225, 240));
         std::wstring guide =
-            L"\u2022 Close to Tray + Keep Greyed-Out keeps '" + to_w(G.cfg.adapter_name) +
-            L"' visible as Disconnected (red-X) in Network Connections when OFF.\n"
-            L"\u2022 Device description uses tunnel_type ('" + to_w(G.cfg.adapter_tunnel_type) +
-            L" Tunnel') with fixed GUID (zero duplicates). Right-click Tray -> Exit to remove.";
+            L"\u2022 Service 1 automatically checks adapter_keeper_state.ini; if Service 2 is absent, Service 1 installs & starts it.\n"
+            L"\u2022 Service 2 holds '" + to_w(G.cfg.adapter_name) + L"' (" + to_w(G.cfg.adapter_tunnel_type) +
+            L" Tunnel) permanently (greyed-out when OFF). No tray icon required.";
         g.DrawString(guide.c_str(), -1, &fb, RectF(290, 580, 646, 62), nullptr, &tb);
 
     } else if (G.active_tab == 2) {
@@ -829,6 +833,7 @@ void handle_click(int id) {
         auto nssm = NssmManager::find_nssm(G.app_dir);
         if (!nssm.empty() && !G.cfg.keeper_service_name.empty()) {
             NssmManager::run_nssm(nssm, "stop \"" + G.cfg.keeper_service_name + "\"");
+            KeeperCoordinator::remove_evidence(G.app_dir);
         }
         if (G.running.load()) stop_engine(true);
         else G.wintun.delete_adapter();
@@ -865,7 +870,6 @@ void handle_click(int id) {
             return;
         case HIT_TGL_ADAPTER:      toggle_and_save(G.cfg.adapter_enabled, "adapter_enabled"); return;
         case HIT_TGL_PERSIST:      toggle_and_save(G.cfg.adapter_persist, "adapter_persist"); return;
-        case HIT_TGL_TRAY:         toggle_and_save(G.cfg.close_to_tray, "close_to_tray"); return;
         case HIT_TGL_AUTO_ROUTE:   toggle_and_save(G.cfg.adapter_auto_route, "adapter_auto_route"); return;
         case HIT_TGL_STRICT_ROUTE: toggle_and_save(G.cfg.adapter_strict_route, "adapter_strict_route"); return;
         case HIT_TGL_SNIFF:        toggle_and_save(G.cfg.adapter_sniff, "adapter_sniff"); return;
@@ -1003,29 +1007,6 @@ void create_inputs() {
 }
 
 
-void add_tray_icon(HWND hw) {
-    if (G.tray_added) return;
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hw;
-    nid.uID = 1;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
-    wcsncpy(nid.szTip, L"GreenTunnel Studio C++ v4.5.0 (Right-click for menu)", 127);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) G.tray_added = true;
-}
-
-void remove_tray_icon(HWND hw) {
-    if (!G.tray_added) return;
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hw;
-    nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
-    G.tray_added = false;
-}
-
 void enable_win11_dark_chrome(HWND hw) {
     HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
     if (!hDwm) return;
@@ -1094,41 +1075,6 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 static const char* flts[] = {"ALL", "TRACE", "INFO", "WARNING", "ERROR"};
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hw, ID_CMB_LOG_FILTER), CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < 5) { G.console_filter = flts[sel]; rerender_console(); }
-            } else if (id == ID_TRAY_OPEN) {
-                ShowWindow(hw, SW_SHOW);
-                ShowWindow(hw, SW_RESTORE);
-                SetForegroundWindow(hw);
-            } else if (id == ID_TRAY_TOGGLE) {
-                if (G.running.load()) stop_engine(false);
-                else start_engine();
-            } else if (id == ID_TRAY_DEL_ADAP) {
-                if (G.running.load()) stop_engine(true);
-                else G.wintun.delete_adapter();
-                InvalidateRect(hw, nullptr, FALSE);
-            } else if (id == ID_TRAY_EXIT) {
-                G.force_exit = true;
-                stop_engine(true);
-                remove_tray_icon(hw);
-                DestroyWindow(hw);
-            }
-            return 0;
-        }
-        case WM_APP_TRAY: {
-            if (lp == WM_LBUTTONDBLCLK) {
-                ShowWindow(hw, SW_SHOW);
-                ShowWindow(hw, SW_RESTORE);
-                SetForegroundWindow(hw);
-            } else if (lp == WM_RBUTTONUP) {
-                POINT pt{}; GetCursorPos(&pt);
-                HMENU hm = CreatePopupMenu();
-                AppendMenuW(hm, MF_STRING, ID_TRAY_OPEN, L"Open GreenTunnel Studio");
-                AppendMenuW(hm, MF_STRING, ID_TRAY_TOGGLE, G.running.load() ? L"Stop Engine (Keep Adapter Greyed-Out)" : L"Start Engine");
-                AppendMenuW(hm, MF_STRING, ID_TRAY_DEL_ADAP, L"Delete Virtual Adapter");
-                AppendMenuW(hm, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hm, MF_STRING, ID_TRAY_EXIT, L"Exit (Remove Adapter)");
-                SetForegroundWindow(hw);
-                TrackPopupMenu(hm, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hw, nullptr);
-                DestroyMenu(hm);
             }
             return 0;
         }
@@ -1136,23 +1082,14 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
             stop_engine(true);
-            remove_tray_icon(hw);
             return 1;
         case WM_CLOSE:
-            if (!G.force_exit && G.cfg.close_to_tray && G.cfg.adapter_persist) {
-                // Keep tray resident so the greyed-out Wintun adapter stays present in Network Connections!
-                add_tray_icon(hw);
-                ShowWindow(hw, SW_HIDE);
-                log_info("GUI", "Minimized to System Tray (adapter stays present; right-click Tray -> Exit to quit).");
-                return 0;
-            }
+            // Service 2 keeps the adapter permanently in place — GUI closes cleanly without Tray!
             stop_engine(true);
-            remove_tray_icon(hw);
             DestroyWindow(hw);
             return 0;
         case WM_DESTROY:
             KillTimer(hw, TIMER_STATS);
-            remove_tray_icon(hw);
             PostQuitMessage(0);
             return 0;
     }
@@ -1183,7 +1120,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     // Permanent Adapter Keeper Windows Service mode (Service #2)
     // Holds the Wintun adapter handle open forever with 0% CPU so it stays visible (greyed-out when Engine is OFF).
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--adapter-keeper") != std::wstring::npos) {
-        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.5.0...");
+        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.6.0...");
         HANDLE kmu = CreateMutexW(nullptr, TRUE, L"Global\\GreenTunnelAdapterKeeperMutex");
         if (kmu && GetLastError() == ERROR_ALREADY_EXISTS) {
             log_warn("KEEPER", "Adapter Keeper Service already running — exiting duplicate.");
@@ -1196,6 +1133,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         WNDCLASSW kwc{};
         kwc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
             if (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_QUERYENDSESSION) {
+                KeeperCoordinator::remove_evidence(G.app_dir);
                 G.wintun.delete_adapter();
                 if (msg == WM_CLOSE) DestroyWindow(hw);
                 return 1;
@@ -1212,14 +1150,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (G.wintun.ensure_adapter(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
                                     G.cfg.adapter_mtu, G.cfg.adapter_route_metric,
                                     G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6)) {
+            KeeperCoordinator::write_evidence(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_tunnel_type,
+                                              G.cfg.adapter_ip, G.cfg.adapter_mask, G.wintun.if_index());
             log_info("KEEPER", "Permanent adapter '" + G.cfg.adapter_name + "' (" + G.cfg.adapter_tunnel_type +
-                               " Tunnel) is LOCKED IN PLACE (greyed-out until Engine starts).");
+                               " Tunnel) is LOCKED IN PLACE (greyed-out until Service 1 / Engine starts).");
             MSG km{};
             while (GetMessageW(&km, nullptr, 0, 0) > 0) {
                 TranslateMessage(&km);
                 DispatchMessageW(&km);
             }
         }
+        KeeperCoordinator::remove_evidence(G.app_dir);
         G.wintun.delete_adapter();
         if (hKeepWnd && IsWindow(hKeepWnd)) DestroyWindow(hKeepWnd);
         if (kmu) { ReleaseMutex(kmu); CloseHandle(kmu); }
@@ -1230,7 +1171,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.5.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.6.0 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
         G.sys_proxy.recover_if_stranded();
 
@@ -1285,7 +1226,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.5.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.6.0 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1305,22 +1246,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (G.hwnd) PostMessageW(G.hwnd, WM_APP_LOG, 0, 0);
     });
 
-    // If persistent adapter is enabled and no service holds the mutex, pre-attach/ensure adapter on launch
-    if (G.cfg.adapter_enabled && G.cfg.adapter_persist && G.bin_wintun_ok) {
-        HANDLE probe_mu = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\GreenTunnelStudioEngineMutex");
-        if (probe_mu) {
-            CloseHandle(probe_mu);
-        } else {
-            G.wintun.ensure_adapter(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
-                                    G.cfg.adapter_mtu, G.cfg.adapter_route_metric, G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6);
-        }
-    }
+
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.5.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.6.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
-    if (G.cfg.close_to_tray) add_tray_icon(G.hwnd);
     ShowWindow(G.hwnd, nCmdShow);
     UpdateWindow(G.hwnd);
 
