@@ -1,0 +1,151 @@
+name: Windows Native Build, Live LBBDSA & Permanent Release
+
+on:
+  push:
+    branches: [Master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [Master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_lbbdsa_and_release:
+    name: Native Win64 Build + Live Windows VM LBBDSA + Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository (SHA-256 native git clone)
+        shell: pwsh
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+
+      - name: Detect Version from src/main_gui.cpp
+        id: ver
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw src/main_gui.cpp
+          if ($content -match 'GreenTunnel Studio C\+\+ (v\d+\.\d+\.\d+)') {
+            $v = $Matches[1]
+          } else {
+            $v = "v4.8.1"
+          }
+          $v_under = $v -replace '\.', '_'
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "version_under=$v_under" >> $env:GITHUB_OUTPUT
+          Write-Host "Detected version: $v ($v_under)"
+
+      - name: Compile Native Win64 Unit Tests & SingGreenRouter.exe (MinGW-w64 C++20)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          g++ --version
+          g++ -std=c++20 -O2 -Wall -Wno-cast-function-type tests/test_core.cpp -o build/test_core.exe
+          windres src/app.rc -O coff -o build/app.res
+          g++ -std=c++20 -O2 -Wall -Wno-cast-function-type -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN `
+            -municode -static -static-libgcc -static-libstdc++ -mwindows `
+            src/main_gui.cpp build/app.res -o build/SingGreenRouter.exe `
+            -lws2_32 -liphlpapi -lwinhttp -lwininet -lgdi32 -lgdiplus -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lshlwapi -lpsapi -ldnsapi
+          strip build/SingGreenRouter.exe
+          Get-Item build/SingGreenRouter.exe | Format-Table Name, Length
+          Write-Host "=== PE DLL Imports ==="
+          objdump -p build/SingGreenRouter.exe | Select-String "DLL Name:"
+
+      - name: Run Native Windows C++20 Unit Tests (9/9)
+        shell: pwsh
+        run: |
+          .\build\test_core.exe
+
+      - name: Fetch Official Signed Wintun 0.14.1 (amd64) for Live Windows VM Test
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "build/wintun.zip"
+          Expand-Archive -Path "build/wintun.zip" -DestinationPath "build/wintun_ext" -Force
+          Copy-Item "build/wintun_ext/wintun/bin/amd64/wintun.dll" "build/wintun.dll" -Force
+          Remove-Item "build/wintun.zip" -Force
+          Remove-Item "build/wintun_ext" -Recurse -Force
+          Get-Item build/wintun.dll | Format-Table Name, Length
+
+      - name: Run Live Windows VM LBBDSA (Wintun + Mock-DPI + Win32 Memory/GDI + PrintWindow Screenshots + Teardown)
+        shell: pwsh
+        run: |
+          python tests/win_lbbdsa_harness.py build/SingGreenRouter.exe lbbdsa_evidence
+
+      - name: Write GitHub Actions Step Summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path lbbdsa_evidence/lbbdsa_report.json) {
+            $r = Get-Content -Raw lbbdsa_evidence/lbbdsa_report.json
+            "## Live Windows VM LBBDSA Verification Report (${{ steps.ver.outputs.version }})" >> $env:GITHUB_STEP_SUMMARY
+            '```json' >> $env:GITHUB_STEP_SUMMARY
+            $r >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Package Runnable Win64 Release Zip, LBBDSA Evidence Zip & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version_under }}"
+          $relDir = "release_stage/GreenDPI_Circumvention_${v}"
+          New-Item -ItemType Directory -Force -Path $relDir | Out-Null
+          Copy-Item build/SingGreenRouter.exe $relDir/
+          Copy-Item build/wintun.dll $relDir/
+          Copy-Item README.md, LICENSE, CHANGELOG.md, setup_deps.ps1, CMakeLists.txt, greendpi_github_sync.py $relDir/
+          Copy-Item -Recurse src, res, tests $relDir/
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $mainZip = "dist/GreenDPI_Circumvention_${v}_Win64.zip"
+          $evZip   = "dist/LBBDSA_Evidence_${v}.zip"
+          Compress-Archive -Path "$relDir/*" -DestinationPath $mainZip -CompressionLevel Optimal -Force
+          Compress-Archive -Path "lbbdsa_evidence/*" -DestinationPath $evZip -CompressionLevel Optimal -Force
+
+          $hashes = @()
+          foreach ($f in Get-ChildItem dist/*.zip) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            $hashes += "$h  $($f.Name)"
+          }
+          $hashes | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish Permanent GitHub Release (Unlimited Downloads, Never Expires)
+        if: github.ref == 'refs/heads/Master' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.version }}"
+          $v_under = "${{ steps.ver.outputs.version_under }}"
+          $lines = @(
+            "## GreenDPI Circumvention $tag — Native Windows x64 Release",
+            "",
+            "Built, unit-tested (9/9), and verified live on a real **Windows VM (GitHub Actions windows-latest)** under full **LBBDSA**:",
+            "- Real Wintun virtual adapter creation & configuration",
+            "- Live 2.2 KB Post-Quantum Mock-DPI surgical SNI-midpoint split + 20-connection burst",
+            "- Live Win32 memory, handle, GDI & USER object leak profiling",
+            "- Live native Win32/GDI+ PrintWindow UI screenshot capture across all 4 tabs",
+            "- Strict process-tree teardown (0 lingering processes)",
+            "",
+            "### Quick Install (Windows PowerShell)",
+            '```powershell',
+            '$d="$PWD\GreenDPI_Circumvention"; $z="$env:TEMP\greendpi.zip"; Invoke-WebRequest -Uri "https://github.com/' + "${{ github.repository }}" + '/releases/download/' + $tag + '/GreenDPI_Circumvention_' + $v_under + '_Win64.zip" -OutFile $z; Expand-Archive -Path $z -DestinationPath $d -Force; Remove-Item $z -Force',
+            '```'
+          )
+          $issueLines = gh issue list --state all --limit 25 --json number,title,state --jq '.[] | "- #\(.number) [\(.state)] \(.title)"' 2>$null
+          if ($issueLines) {
+            $lines += @("", "### Tracked GitHub Issues") + $issueLines
+          }
+          $lines -join "`n" | Out-File -Encoding utf8 release_notes.md
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist/GreenDPI_Circumvention_${v_under}_Win64.zip" "dist/LBBDSA_Evidence_${v_under}.zip" dist/SHA256SUMS.txt --clobber
+            gh release edit $tag --notes-file release_notes.md
+          } else {
+            gh release create $tag "dist/GreenDPI_Circumvention_${v_under}_Win64.zip" "dist/LBBDSA_Evidence_${v_under}.zip" dist/SHA256SUMS.txt `
+              --title "GreenDPI Circumvention $tag (Win64 Native + LBBDSA Verified)" `
+              --notes-file release_notes.md `
+              --latest
+          }

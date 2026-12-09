@@ -29,9 +29,15 @@ struct PhysicalUplinkInfo {
     uint32_t if_index = 0;
     std::string local_ip;
     std::string gw_ip;
+    uint32_t mtu = 1500;
+    bool is_mobile_tether = false;
     uint64_t generation = 0;
 
-    bool valid() const { return if_index != 0 && !local_ip.empty(); }
+    static bool is_unusable_ip(const std::string& ip) {
+        return ip.empty() || ip == "0.0.0.0" || ip.rfind("169.254.", 0) == 0 || ip.rfind("127.", 0) == 0;
+    }
+
+    bool valid() const { return if_index != 0 && !is_unusable_ip(local_ip); }
     bool same_endpoint(const PhysicalUplinkInfo& o) const {
         return if_index == o.if_index && local_ip == o.local_ip && gw_ip == o.gw_ip;
     }
@@ -53,6 +59,8 @@ public:
         struct NicInfo {
             std::string ip;
             uint32_t metric = 0;
+            uint32_t mtu = 1500;
+            bool is_mobile_tether = false;
             bool is_up = false;
         };
         std::unordered_map<uint32_t, NicInfo> nics;
@@ -88,7 +96,20 @@ public:
                     }
                 }
                 if (!ip.empty()) {
-                    nics[idx] = {ip, a->Ipv4Metric, true};
+                    uint32_t nic_mtu = (a->Mtu >= 1280 && a->Mtu <= 9000) ? static_cast<uint32_t>(a->Mtu) : 1500u;
+                    bool tether = false;
+                    if (a->Description) {
+                        if (wcsstr(a->Description, L"NDIS") || wcsstr(a->Description, L"RNDIS") ||
+                            wcsstr(a->Description, L"Mobile") || wcsstr(a->Description, L"Cellular") ||
+                            wcsstr(a->Description, L"USB")) {
+                            tether = true;
+                        }
+                    }
+                    if (a->FriendlyName && (wcsstr(a->FriendlyName, L"Phone") || wcsstr(a->FriendlyName, L"Tether") ||
+                                            wcsstr(a->FriendlyName, L"USB"))) {
+                        tether = true;
+                    }
+                    nics[idx] = {ip, a->Ipv4Metric, nic_mtu, tether, true};
                 }
             }
         }
@@ -99,6 +120,8 @@ public:
                 if (ni.ip == override_ip) {
                     best.if_index = idx;
                     best.local_ip = ni.ip;
+                    best.mtu = ni.mtu;
+                    best.is_mobile_tether = ni.is_mobile_tether;
                     break;
                 }
             }
@@ -131,25 +154,31 @@ public:
                     best.if_index = idx;
                     best.local_ip = it->second.ip;
                     best.gw_ip = gw;
+                    best.mtu = it->second.mtu;
+                    best.is_mobile_tether = it->second.is_mobile_tether;
                 }
             }
             FreeMibTable(table);
         }
 
-        // Fallback if GetIpForwardTable2 yielded nothing (e.g., unusual mobile/PPP link)
+        // Fallback if GetIpForwardTable2 yielded nothing (strictly rejecting APIPA 169.254.x.x!)
         if (!best.valid()) {
             in_addr dst_a{};
             inet_pton(AF_INET, "1.1.1.1", &dst_a);
             MIB_IPFORWARDROW row{};
             if (GetBestRoute(dst_a.s_addr, 0, &row) == NO_ERROR && row.dwForwardIfIndex != exclude_tun_ifidx) {
-                best.if_index = row.dwForwardIfIndex;
-                in_addr gw{}; gw.s_addr = row.dwForwardNextHop;
-                char gw_buf[64]{}; inet_ntop(AF_INET, &gw, gw_buf, sizeof(gw_buf));
-                best.gw_ip = gw_buf;
-                auto it = nics.find(best.if_index);
-                if (it != nics.end()) best.local_ip = it->second.ip;
+                auto it = nics.find(row.dwForwardIfIndex);
+                if (it != nics.end() && !PhysicalUplinkInfo::is_unusable_ip(it->second.ip)) {
+                    best.if_index = row.dwForwardIfIndex;
+                    in_addr gw{}; gw.s_addr = row.dwForwardNextHop;
+                    char gw_buf[64]{}; inet_ntop(AF_INET, &gw, gw_buf, sizeof(gw_buf));
+                    if (!PhysicalUplinkInfo::is_unusable_ip(gw_buf)) best.gw_ip = gw_buf;
+                    best.local_ip = it->second.ip;
+                    best.mtu = it->second.mtu;
+                    best.is_mobile_tether = it->second.is_mobile_tether;
+                }
             }
-            if (best.local_ip.empty()) {
+            if (!best.valid()) {
                 SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                 if (s != INVALID_SOCKET) {
                     sockaddr_in dst{}; dst.sin_family = AF_INET; dst.sin_port = htons(53); dst.sin_addr = dst_a;
@@ -157,7 +186,18 @@ public:
                         sockaddr_in loc{}; int len = sizeof(loc);
                         if (getsockname(s, reinterpret_cast<sockaddr*>(&loc), &len) == 0) {
                             char buf[64]{}; inet_ntop(AF_INET, &loc.sin_addr, buf, sizeof(buf));
-                            if (exclude_tun_ip != buf) best.local_ip = buf;
+                            std::string cand(buf);
+                            if (cand != exclude_tun_ip && !PhysicalUplinkInfo::is_unusable_ip(cand)) {
+                                best.local_ip = cand;
+                                for (const auto& [idx, ni] : nics) {
+                                    if (ni.ip == cand) {
+                                        best.if_index = idx;
+                                        best.mtu = ni.mtu;
+                                        best.is_mobile_tether = ni.is_mobile_tether;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     closesocket(s);
@@ -178,7 +218,12 @@ public:
             exclude_tun_ip_    = exclude_tun_ip;
             override_ip_       = override_ip;
             on_change_         = std::move(on_change);
-            current_           = detect_best(exclude_tun_ifidx_, exclude_tun_ip_, override_ip_);
+            // Retry briefly if Windows NICs are mid-DHCP transition at startup (prevents ifIndex=0 race)
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                current_ = detect_best(exclude_tun_ifidx_, exclude_tun_ip_, override_ip_);
+                if (current_.valid()) break;
+                Sleep(100);
+            }
             current_.generation = 1;
         }
         running_ = true;

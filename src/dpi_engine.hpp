@@ -145,8 +145,17 @@ public:
             };
             size_t cut = find_raw_tcp_split_offset(data, len, sni_mid, cs);
             if (sni_mid && cut > 0 && cut < len) {
-                push_sliced(0, cut);
-                push_sliced(cut, len);
+                // v4.8.1 Surgical SNI-Midpoint Split: 2-3 TCP segments instead of 45-58 tiny
+                // packets on 2 KB post-quantum ML-KEM ClientHellos (eliminates carrier NAT pacing).
+                // Leading chunk honors cs if cut > cs, second chunk ends at exact SNI midpoint,
+                // final chunk carries the rest of the ClientHello in one full segment.
+                if (cut > cs) {
+                    out.emplace_back(data, data + cs);
+                    out.emplace_back(data + cs, data + cut);
+                } else {
+                    out.emplace_back(data, data + cut);
+                }
+                out.emplace_back(data + cut, data + len);
                 return out;
             }
             push_sliced(0, len);
@@ -162,8 +171,13 @@ public:
             };
             size_t cut = find_raw_tcp_split_offset(data, len, true, cs);
             if (cut > 0 && cut < len) {
-                push_sliced(0, cut);
-                push_sliced(cut, len);
+                if (cut > cs) {
+                    out.emplace_back(data, data + cs);
+                    out.emplace_back(data + cs, data + cut);
+                } else {
+                    out.emplace_back(data, data + cut);
+                }
+                out.emplace_back(data + cut, data + len);
                 return out;
             }
             push_sliced(0, len);

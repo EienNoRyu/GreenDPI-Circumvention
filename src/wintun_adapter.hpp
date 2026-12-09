@@ -341,25 +341,60 @@ public:
 
         if (new_phys_ifidx == 0 || new_phys_gw.empty() || new_phys_gw == "0.0.0.0") return;
 
-        auto install_bypass = [&](const std::string& prefix, uint8_t plen) {
+        auto install_bypass = [&](const std::string& prefix, uint8_t plen, uint32_t ifidx, const std::string& gw, ULONG metric) {
             MIB_IPFORWARD_ROW2 row{};
-            if (add_route_native(prefix, plen, new_phys_gw, new_phys_ifidx, 1, &row)) {
+            if (add_route_native(prefix, plen, gw, ifidx, metric, &row)) {
                 active_bypass_routes_.push_back(row);
             }
         };
 
-        // 1. DoH upstream endpoints always bypass TUN so DNS never loops
+        // 1. DoH upstream endpoints always bypass TUN via active physical uplink so DNS never loops
         for (const char* doh_ip : {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"}) {
-            install_bypass(doh_ip, 32);
+            install_bypass(doh_ip, 32, new_phys_ifidx, new_phys_gw, 1);
         }
 
-        // 2. RFC 1918 LAN & user-configured excluded CIDRs bypass TUN (prevents LAN device fragmentation!)
+        // 2. v4.8.1: Pin every UP physical NIC's on-link LAN subnet (e.g., Wi-Fi 192.168.18.0/24)
+        //    to its OWN interface (metric=1, on-link gw=0.0.0.0) so switching default internet to
+        //    USB Tethering never hijacks local Wi-Fi LAN devices (like Chromecast :8009)!
+        {
+            ULONG buflen = 32768;
+            std::vector<uint8_t> abuf(buflen);
+            ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                            nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(abuf.data()), &buflen);
+            if (rc == ERROR_BUFFER_OVERFLOW) {
+                abuf.resize(buflen);
+                rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                          nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(abuf.data()), &buflen);
+            }
+            if (rc == NO_ERROR) {
+                for (auto* a = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(abuf.data()); a != nullptr; a = a->Next) {
+                    if (a->IfIndex == 0 || a->IfIndex == tun_ifidx_) continue;
+                    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->OperStatus != IfOperStatusUp) continue;
+                    if (a->Description && wcsstr(a->Description, L"Wintun")) continue;
+                    for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+                        if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                        uint8_t plen = ua->OnLinkPrefixLength;
+                        if (plen == 0 || plen > 30) continue;
+                        auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+                        uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+                        if ((ip_h >> 24) == 127 || (ip_h >> 16) == 0xA9FEu) continue;
+                        uint32_t mask_h = (plen == 0) ? 0u : (0xFFFFFFFFu << (32 - plen));
+                        uint32_t net_n = htonl(ip_h & mask_h);
+                        char nbuf[32]{};
+                        inet_ntop(AF_INET, &net_n, nbuf, sizeof(nbuf));
+                        install_bypass(nbuf, plen, a->IfIndex, "0.0.0.0", 1);
+                    }
+                }
+            }
+        }
+
+        // 3. Broad RFC 1918 & user-configured excluded CIDRs at metric=50 (strictly lower priority
+        //    than specific on-link /24 subnets above, so Wi-Fi LAN never gets routed over USB tethering!)
         auto cidrs = parse_cidrs(exclude_cidrs_);
         for (const auto& c : cidrs) {
-            // Do not bypass 10.0.0.0/8 if it would shadow our own 10.77.0.0/30 TUN gateway (10.77.0.0/30 is more specific, so it's safe!)
-            install_bypass(c.prefix_ip, c.prefix_len);
+            install_bypass(c.prefix_ip, c.prefix_len, new_phys_ifidx, new_phys_gw, 50);
         }
-        install_bypass("169.254.0.0", 16);
+        install_bypass("169.254.0.0", 16, new_phys_ifidx, new_phys_gw, 50);
 
         log_info("WINTUN", "Updated " + std::to_string(active_bypass_routes_.size()) +
                            " physical bypass routes (DoH + LAN CIDRs) -> ifIndex=" +

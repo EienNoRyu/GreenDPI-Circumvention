@@ -126,16 +126,29 @@ int main() {
     std::cout << "[PASS] TLS SNI-midpoint RFC 8446 record split (" << frags.size() << " records)\n";
 
     auto raw_frags = DpiEngine::build_fragments(ch.data(), ch.size(), true, 40, false, true);
-    assert(raw_frags.size() >= 3);
+    assert(raw_frags.size() >= 2 && raw_frags.size() <= 3);
     std::vector<uint8_t> raw_rebuilt;
     for (const auto& f : raw_frags) {
-        assert(f.size() <= 40);
         std::string sf(reinterpret_cast<const char*>(f.data()), f.size());
         assert(sf.find("nyaa.si") == std::string::npos);
         raw_rebuilt.insert(raw_rebuilt.end(), f.begin(), f.end());
     }
     assert(raw_rebuilt == ch);
-    std::cout << "[PASS] GreenTunnel v3 40B raw TCP multi-chunk split (" << raw_frags.size() << " chunks, all <=40B)\n";
+    std::cout << "[PASS] v4.8.1 surgical SNI-midpoint split (" << raw_frags.size() << " segments, SNI cleanly severed)\n";
+
+    // Simulate a 2,200-byte Chrome/Brave post-quantum ML-KEM TLS 1.3 ClientHello
+    std::vector<uint8_t> pq_ch = ch;
+    pq_ch.insert(pq_ch.end(), 2100, 0xAB);
+    auto pq_frags = DpiEngine::build_fragments(pq_ch.data(), pq_ch.size(), true, 40, false, true);
+    assert(pq_frags.size() == 3);  // 3 segments instead of 55+!
+    std::vector<uint8_t> pq_rebuilt;
+    for (const auto& f : pq_frags) {
+        std::string sf(reinterpret_cast<const char*>(f.data()), f.size());
+        assert(sf.find("nyaa.si") == std::string::npos);
+        pq_rebuilt.insert(pq_rebuilt.end(), f.begin(), f.end());
+    }
+    assert(pq_rebuilt == pq_ch);
+    std::cout << "[PASS] v4.8.1 2.2 KB post-quantum ClientHello -> " << pq_frags.size() << " segments (zero carrier NAT spam)\n";
 
     size_t cut = DpiEngine::find_raw_tcp_split_offset(ch.data(), ch.size(), true, 40);
     auto spans = plan_tcp_split_spans(ch.size(), cut, 40);

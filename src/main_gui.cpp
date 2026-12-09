@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.8.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.8.1
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -307,7 +307,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.8.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.8.1 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
@@ -371,7 +371,10 @@ bool start_engine() {
     // 2b. Start Wintun L3 Router + L3 Bridge + Adapter Bridge
     if (G.cfg.adapter_enabled && G.wintun.is_up()) {
         auto send_fn = [](const uint8_t* p, size_t n) { return G.wintun.send_packet(p, n); };
-        if (G.tun_router) G.tun_router->start(G.cfg, phys_ip, up.if_index, send_fn, refresh_cb);
+        if (G.tun_router) {
+            G.tun_router->set_uplink_mtu(up.mtu, up.is_mobile_tether);
+            G.tun_router->start(G.cfg, phys_ip, up.if_index, send_fn, refresh_cb);
+        }
         if (G.l3_bridge)  G.l3_bridge->start(tun_gw, G.cfg.proxy_port, send_fn);
         G.bridge = std::make_unique<AdapterBridge>();
         G.bridge->start(G.cfg.adapter_ip, G.cfg.proxy_port, "127.0.0.1");
@@ -385,7 +388,7 @@ bool start_engine() {
             std::string new_ip = (G.cfg.outbound_ip.empty() || G.cfg.outbound_ip == "auto")
                 ? fresh.local_ip : G.cfg.outbound_ip;
             if (G.proxy)      G.proxy->update_uplink(fresh.if_index, new_ip);
-            if (G.tun_router) G.tun_router->update_uplink(fresh.if_index, new_ip);
+            if (G.tun_router) G.tun_router->update_uplink(fresh.if_index, new_ip, fresh.mtu, fresh.is_mobile_tether);
             if (G.cfg.adapter_enabled && G.cfg.adapter_auto_route && G.wintun.is_up()) {
                 G.wintun.update_physical_bypass_routes(fresh.if_index, fresh.gw_ip);
             }
@@ -1192,7 +1195,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     // Permanent Adapter Keeper Windows Service mode (Service #2)
     // Holds the Wintun adapter handle open forever with 0% CPU so it stays visible (greyed-out when Engine is OFF).
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--adapter-keeper") != std::wstring::npos) {
-        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.8.0...");
+        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.8.1...");
         HANDLE kmu = CreateMutexW(nullptr, TRUE, L"Global\\GreenTunnelAdapterKeeperMutex");
         if (kmu && GetLastError() == ERROR_ALREADY_EXISTS) {
             log_warn("KEEPER", "Adapter Keeper Service already running — exiting duplicate.");
@@ -1243,7 +1246,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.8.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.8.1 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
         if (!is_another_engine_running()) {
             G.sys_proxy.recover_if_stranded();
@@ -1308,7 +1311,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.8.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.8.1 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1331,7 +1334,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.8.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.8.1 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     G.tray_popup.init(

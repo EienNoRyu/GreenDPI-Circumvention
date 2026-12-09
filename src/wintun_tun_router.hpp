@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -103,16 +104,32 @@ public:
                             "B, WScale=7, DoH=ON, QUIC_block=ON)");
     }
 
+    void set_uplink_mtu(uint32_t uplink_mtu, bool is_mobile_tether) {
+        // v4.8.1: Clamp MSS to 1240 (MTU=1280 safe 464XLAT/RNDIS floor) on mobile tethering or low-MTU links,
+        // and to min(uplink_mtu - 40, 1420) on Wi-Fi/Ethernet to prevent PMTUD blackholes!
+        size_t mss = 1240;
+        if (!is_mobile_tether && uplink_mtu >= 1460) {
+            mss = std::min<size_t>(static_cast<size_t>(uplink_mtu) - 40u, 1420u);
+        } else if (uplink_mtu >= 1280) {
+            mss = std::min<size_t>(static_cast<size_t>(uplink_mtu) - 40u, 1240u);
+        }
+        tun_mss_.store(mss, std::memory_order_relaxed);
+    }
+
     // Live atomic physical uplink update called by UplinkMonitor on NIC/DHCP change
-    void update_uplink(uint32_t new_phys_ifidx, const std::string& new_phys_ip) {
+    void update_uplink(uint32_t new_phys_ifidx, const std::string& new_phys_ip,
+                       uint32_t uplink_mtu = 1500, bool is_mobile_tether = false) {
         {
             std::lock_guard<std::mutex> lk(uplink_mu_);
             phys_ifidx_ = new_phys_ifidx;
             phys_ip_    = new_phys_ip;
         }
+        set_uplink_mtu(uplink_mtu, is_mobile_tether);
         if (dns_) dns_->reset_connections();
         log_info("TUN-DPI", "Live uplink updated -> phys_if=" + std::to_string(new_phys_ifidx) +
-                            " phys_ip=" + (new_phys_ip.empty() ? "auto" : new_phys_ip));
+                            " phys_ip=" + (new_phys_ip.empty() ? "auto" : new_phys_ip) +
+                            " mss=" + std::to_string(tun_mss_.load()) +
+                            (is_mobile_tether ? " (mobile/RNDIS)" : ""));
     }
 
     const TunStats& stats() const { return stats_; }
@@ -170,7 +187,15 @@ private:
     static constexpr uint8_t TCP_RST = 0x04;
     static constexpr uint8_t TCP_PSH = 0x08;
     static constexpr uint8_t TCP_ACK = 0x10;
-    static constexpr size_t  TUN_MSS = 1460;
+    static constexpr size_t  TUN_MSS_MAX = 1460;
+
+    struct UnackedSeg {
+        uint32_t seq = 0;
+        uint8_t  flags = 0;
+        std::vector<uint8_t> data;
+        std::chrono::steady_clock::time_point sent_at;
+        int retries = 0;
+    };
 
     struct TcpSession {
         FlowKey key{};
@@ -197,6 +222,8 @@ private:
         bool client_fin_sent_to_up = false;
         std::vector<uint8_t> pending_tx;
         std::map<uint32_t, std::vector<uint8_t>> ooo_buf;
+        std::deque<UnackedSeg> unacked;
+        int dup_ack_count = 0;
         std::chrono::steady_clock::time_point last_active = std::chrono::steady_clock::now();
 
         ~TcpSession() {
@@ -337,9 +364,10 @@ private:
         std::memcpy(pkt + 34, &wnd_n, 2);
 
         if (include_syn_opts) {
+            size_t adv_mss = tun_mss_.load(std::memory_order_relaxed);
             pkt[40] = 0x02; pkt[41] = 0x04;
-            pkt[42] = static_cast<uint8_t>((TUN_MSS >> 8) & 0xFF);
-            pkt[43] = static_cast<uint8_t>(TUN_MSS & 0xFF);
+            pkt[42] = static_cast<uint8_t>((adv_mss >> 8) & 0xFF);
+            pkt[43] = static_cast<uint8_t>(adv_mss & 0xFF);
             if (advertise_wscale) {
                 pkt[44] = 0x01;              // NOP
                 pkt[45] = 0x03;              // WScale option
@@ -479,8 +507,115 @@ private:
         return up;
     }
 
+    // v4.8.1: Handle Windows TCP/53 DNS fallback to virtual TUN DNS IP (e.g. 10.77.0.2:53) via DoH!
+    void run_tcp_dns_doh_worker(std::shared_ptr<TcpSession> s) {
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            s->connected = true;
+            uint32_t syn_seq = s->my_seq;
+            s->my_seq += 1;
+            s->peer_ack = syn_seq;
+            inject_tcp_packet(s->key, syn_seq, s->client_next_seq, TCP_SYN | TCP_ACK, 65535,
+                              ++s->ip_id, nullptr, 0, true, s->wscale_enabled);
+        }
+        std::vector<uint8_t> req_buf;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+        while (running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            WaitForSingleObject(s->tx_event, 100);
+            if (!running_.load(std::memory_order_relaxed) || !s->alive.load(std::memory_order_relaxed)) break;
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                ResetEvent(s->tx_event);
+                if (!s->pending_tx.empty()) {
+                    req_buf.insert(req_buf.end(), s->pending_tx.begin(), s->pending_tx.end());
+                    s->pending_tx.clear();
+                }
+            }
+            if (req_buf.size() >= 2) {
+                uint16_t dns_len = (uint16_t(req_buf[0]) << 8) | req_buf[1];
+                if (dns_len >= 12 && req_buf.size() >= static_cast<size_t>(dns_len) + 2u) {
+                    std::vector<uint8_t> query(req_buf.begin() + 2, req_buf.begin() + 2 + dns_len);
+                    std::vector<uint8_t> resp = dns_ ? dns_->resolve_wire_doh(query, s->cid) : std::vector<uint8_t>{};
+                    if (!resp.empty()) {
+                        std::vector<uint8_t> framed;
+                        framed.reserve(2 + resp.size());
+                        framed.push_back(static_cast<uint8_t>((resp.size() >> 8) & 0xFF));
+                        framed.push_back(static_cast<uint8_t>(resp.size() & 0xFF));
+                        framed.insert(framed.end(), resp.begin(), resp.end());
+                        size_t mss = tun_mss_.load(std::memory_order_relaxed);
+                        size_t off = 0;
+                        while (off < framed.size()) {
+                            size_t chunk = std::min(mss, framed.size() - off);
+                            uint32_t seg_seq = 0, ack_val = 0;
+                            uint16_t id_val = 0;
+                            {
+                                std::lock_guard<std::mutex> lk(s->mu);
+                                seg_seq = s->my_seq;
+                                s->my_seq += static_cast<uint32_t>(chunk);
+                                ack_val = s->client_next_seq;
+                                id_val = ++s->ip_id;
+                            }
+                            inject_tcp_packet(s->key, seg_seq, ack_val, TCP_ACK | TCP_PSH, 65535,
+                                              id_val, framed.data() + off, chunk);
+                            off += chunk;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (running_.load() && s->alive.load()) {
+            std::lock_guard<std::mutex> lk(s->mu);
+            s->server_fin = true;
+            uint32_t fin_seq = s->my_seq;
+            s->my_seq += 1;
+            inject_tcp_packet(s->key, fin_seq, s->client_next_seq, TCP_FIN | TCP_ACK, 65535, ++s->ip_id, nullptr, 0);
+        }
+        remove_tcp_session(s->key);
+    }
+
+    void retransmit_oldest_if_expired(const std::shared_ptr<TcpSession>& s) {
+        std::vector<uint8_t> payload_copy;
+        uint32_t seg_seq = 0, ack_val = 0;
+        uint16_t id_val = 0;
+        uint8_t flg = 0;
+        bool do_retx = false;
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            if (!s->unacked.empty()) {
+                auto& front = s->unacked.front();
+                auto now = std::chrono::steady_clock::now();
+                int rto_ms = std::min(2000, 250 << std::min(front.retries, 3));
+                if (now - front.sent_at >= std::chrono::milliseconds(rto_ms)) {
+                    if (front.retries >= 8) {
+                        s->alive = false;
+                        return;
+                    }
+                    front.retries++;
+                    front.sent_at = now;
+                    seg_seq = front.seq;
+                    flg = front.flags;
+                    payload_copy = front.data;
+                    ack_val = s->client_next_seq;
+                    id_val = ++s->ip_id;
+                    do_retx = true;
+                }
+            }
+        }
+        if (do_retx && !payload_copy.empty()) {
+            inject_tcp_packet(s->key, seg_seq, ack_val, flg, 65535, id_val, payload_copy.data(), payload_copy.size());
+        }
+    }
+
     void run_tcp_upstream_worker(std::shared_ptr<TcpSession> s) {
         struct Guard { std::atomic<int>& c; ~Guard() { c.fetch_sub(1); } } g{inflight_workers_};
+
+        // v4.8.1: Intercept TCP/53 DNS fallback (eliminates 10s wsa=10060 timeouts to 10.77.0.2:53!)
+        if (s->key.dst_port == 53 && cfg_.dns_mode == "doh" && dns_) {
+            run_tcp_dns_doh_worker(s);
+            return;
+        }
 
         // Check per-process exclusion if any exclusions exist
         if (ProcessExcluder::instance().excluded_count() > 0) {
@@ -563,28 +698,42 @@ private:
                                                                  "dst=" + ip_to_str(s->key.dst_ip) + ":" + std::to_string(s->key.dst_port),
                                                                  buf.data(), static_cast<size_t>(n));
                             }
+                            size_t mss = tun_mss_.load(std::memory_order_relaxed);
                             size_t off = 0;
                             while (off < static_cast<size_t>(n) && running_.load(std::memory_order_relaxed) && s->alive.load(std::memory_order_relaxed)) {
-                                size_t chunk = std::min(TUN_MSS, static_cast<size_t>(n) - off);
+                                size_t chunk = std::min(mss, static_cast<size_t>(n) - off);
                                 uint32_t seg_seq = 0, ack_val = 0;
                                 uint16_t id_val = 0;
+                                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
+                                bool window_ready = false;
                                 {
                                     std::unique_lock<std::mutex> lk(s->mu);
                                     s->last_active = std::chrono::steady_clock::now();
-                                    // Respect scaled client receive window (wakes instantaneously on ACK!)
-                                    s->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                                    window_ready = s->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
                                         if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) return true;
                                         uint32_t inflight = s->my_seq - s->peer_ack;
-                                        uint32_t win = std::max<uint32_t>(s->peer_wnd, TUN_MSS * 4);
+                                        uint32_t win = std::max<uint32_t>(s->peer_wnd, static_cast<uint32_t>(mss * 4));
                                         return (inflight + chunk <= win);
                                     });
                                     if (!s->alive.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)) break;
-                                    seg_seq = s->my_seq;
-                                    s->my_seq += static_cast<uint32_t>(chunk);
-                                    ack_val = s->client_next_seq;
-                                    id_val = ++s->ip_id;
+                                    if (window_ready) {
+                                        seg_seq = s->my_seq;
+                                        s->my_seq += static_cast<uint32_t>(chunk);
+                                        ack_val = s->client_next_seq;
+                                        id_val = ++s->ip_id;
+                                        if (s->unacked.size() < 512) {
+                                            s->unacked.push_back(UnackedSeg{
+                                                seg_seq, flg,
+                                                std::vector<uint8_t>(buf.data() + off, buf.data() + off + chunk),
+                                                std::chrono::steady_clock::now(), 0
+                                            });
+                                        }
+                                    }
                                 }
-                                uint8_t flg = TCP_ACK | ((off + chunk == static_cast<size_t>(n)) ? TCP_PSH : 0);
+                                if (!window_ready) {
+                                    retransmit_oldest_if_expired(s);
+                                    continue;
+                                }
                                 inject_tcp_packet(s->key, seg_seq, ack_val, flg, 65535, id_val, buf.data() + off, chunk);
                                 off += chunk;
                             }
@@ -607,6 +756,11 @@ private:
             if (WaitForSingleObject(s->tx_event, 0) == WAIT_OBJECT_0) {
                 ResetEvent(s->tx_event);
                 if (!drain_pending_tx_on_worker(s, up)) break;
+            }
+
+            // v4.8.1: Check RTO for any unacked segment dropped on the Wintun ring
+            if (wr == WSA_WAIT_TIMEOUT) {
+                retransmit_oldest_if_expired(s);
             }
         }
 
@@ -698,13 +852,41 @@ private:
         bool send_ack = false;
         uint32_t my_seq_snap = 0, ack_snap = 0;
         uint16_t id_snap = 0;
+        bool fast_retx = false;
+        uint32_t retx_seq = 0, retx_ack = 0;
+        uint16_t retx_id = 0;
+        uint8_t  retx_flg = 0;
+        std::vector<uint8_t> retx_data;
 
         {
             std::lock_guard<std::mutex> lk(s->mu);
             s->last_active = std::chrono::steady_clock::now();
             if (flags & TCP_ACK) {
-                if (static_cast<int32_t>(ack - s->peer_ack) > 0) {
+                int32_t ack_adv = static_cast<int32_t>(ack - s->peer_ack);
+                if (ack_adv > 0) {
                     s->peer_ack = ack;
+                    s->dup_ack_count = 0;
+                    while (!s->unacked.empty()) {
+                        const auto& front = s->unacked.front();
+                        uint32_t seg_end = front.seq + static_cast<uint32_t>(front.data.size());
+                        if (static_cast<int32_t>(ack - seg_end) >= 0) {
+                            s->unacked.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                } else if (ack_adv == 0 && plen == 0 && !(flags & TCP_FIN) && !s->unacked.empty()) {
+                    s->dup_ack_count++;
+                    if (s->dup_ack_count == 3) {
+                        auto& front = s->unacked.front();
+                        front.sent_at = std::chrono::steady_clock::now();
+                        retx_seq = front.seq;
+                        retx_flg = front.flags;
+                        retx_data = front.data;
+                        retx_ack = s->client_next_seq;
+                        retx_id = ++s->ip_id;
+                        fast_retx = true;
+                    }
                 }
                 uint32_t scaled_wnd = s->wscale_enabled
                     ? (static_cast<uint32_t>(wnd) << s->client_wscale)
@@ -758,6 +940,9 @@ private:
             }
         }
 
+        if (fast_retx && !retx_data.empty()) {
+            inject_tcp_packet(key, retx_seq, retx_ack, retx_flg, 65535, retx_id, retx_data.data(), retx_data.size());
+        }
         if (send_ack) {
             inject_tcp_packet(key, my_seq_snap, ack_snap, TCP_ACK, 65535, id_snap, nullptr, 0);
         }
@@ -940,6 +1125,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> conn_seq_{0};
     std::atomic<uint64_t> dns_seq_{0};
+    std::atomic<size_t> tun_mss_{1240};
     std::atomic<int> inflight_workers_{0};
     std::atomic<int> inflight_doh_{0};
 
