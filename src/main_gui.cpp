@@ -1,4 +1,4 @@
-// main_gui.cpp — SingGreenRouter C++ v3.3.0 Native Windows 11 Dark GUI + Headless Service Engine.
+// main_gui.cpp — SingGreenRouter C++ v3.3.1 Native Windows 11 Dark GUI + Headless Service Engine.
 // Pure Wintun L3 TUN-to-Winsock Global Mode + Mixed Proxy for Proxifier.
 // ZERO Windows System Proxy / physical-NIC DNS modifications. Statically linked, zero non-system DLL dependencies.
 
@@ -228,7 +228,7 @@ bool start_engine() {
     bool enable_global = (G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "global-windivert");
     bool enable_proxy  = (G.cfg.routing_mode == "hybrid" || G.cfg.routing_mode == "proxifier-wintun");
 
-    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.3.0 (mode=" + G.cfg.routing_mode +
+    log_info("ENGINE", "[START] Launching SingGreenRouter C++ v3.3.1 (mode=" + G.cfg.routing_mode +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, global_tun=" +
                        std::string(enable_global ? "ON" : "OFF") + ", ZERO system proxy changes)...");
 
@@ -391,7 +391,7 @@ void refresh_binary_status() {
     };
     std::string st = std::string("wintun.dll (REQUIRED): ") + ok("wintun.dll") +
                      "   |   nssm.exe (Optional Service): " + ok("nssm.exe") +
-                     "   |   WinDivert: Not Required in v3.3.0";
+                     "   |   WinDivert: Not Required in v3.3.1";
     set_ctrl_text(G.panel_settings, ID_LBL_BIN_STATUS, st);
 }
 
@@ -766,7 +766,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd_main = CreateWindowExW(
         0, wc.lpszClassName,
-        L"SingGreenRouter C++ v3.3.0 — Global Wintun TUN DPI Bypass & Proxifier Engine",
+        L"SingGreenRouter C++ v3.3.1 — Global Wintun TUN DPI Bypass & Proxifier Engine",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 976, 668,
         nullptr, nullptr, hInst, nullptr);
@@ -800,7 +800,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (G.hwnd_main) PostMessageW(G.hwnd_main, WM_APP_LOG, 0, 0);
     });
 
-    log_info("GUI", "[START] SingGreenRouter C++ v3.3.0 GUI initialized (TRACE disk log: " +
+    log_info("GUI", "[START] SingGreenRouter C++ v3.3.1 GUI initialized (TRACE disk log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd_main, nCmdShow);
