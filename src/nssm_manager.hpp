@@ -50,10 +50,10 @@ public:
 
     static bool install(const std::filesystem::path& app_dir, const std::filesystem::path& exe_path,
                         const std::string& svc_name, const std::string& display_name,
-                        const std::string& startup_type) {
+                        const std::string& startup_type, const std::string& exe_args = "--headless") {
         auto nssm = find_nssm(app_dir);
         if (nssm.empty()) return false;
-        int rc = run_nssm(nssm, "install \"" + svc_name + "\" \"" + exe_path.string() + "\" --headless");
+        int rc = run_nssm(nssm, "install \"" + svc_name + "\" \"" + exe_path.string() + "\" " + exe_args);
         if (rc != 0) return false;
         run_nssm(nssm, "set \"" + svc_name + "\" AppDirectory \"" + app_dir.string() + "\"");
         run_nssm(nssm, "set \"" + svc_name + "\" DisplayName \"" + display_name + "\"");

@@ -78,6 +78,8 @@ struct AppConfig {
     std::string service_name    = "SingGreenRouterSvc";
     std::string service_display = "GreenTunnel Studio C++ DPI Router";
     std::string service_startup = "SERVICE_AUTO_START";
+    std::string keeper_service_name    = "SingGreenRouterAdapterKeeper";
+    std::string keeper_service_display = "GreenTunnel Permanent Wintun Adapter Keeper";
 };
 
 inline std::string trim_str(const std::string& s) {
@@ -168,6 +170,8 @@ inline AppConfig load_config_ini(const std::filesystem::path& path) {
     c.service_name         = get("service_name", c.service_name);
     c.service_display      = get("service_display", c.service_display);
     c.service_startup      = get("service_startup", c.service_startup);
+    c.keeper_service_name  = get("keeper_service_name", c.keeper_service_name);
+    c.keeper_service_display = get("keeper_service_display", c.keeper_service_display);
     return c;
 }
 
@@ -224,6 +228,8 @@ inline bool save_config_ini(const std::filesystem::path& path, const AppConfig& 
     f << "service_name=" << c.service_name << "\n";
     f << "service_display=" << c.service_display << "\n";
     f << "service_startup=" << c.service_startup << "\n";
+    f << "keeper_service_name=" << c.keeper_service_name << "\n";
+    f << "keeper_service_display=" << c.keeper_service_display << "\n";
     return true;
 }
 

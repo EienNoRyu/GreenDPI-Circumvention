@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.4.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.5.0
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -74,7 +74,7 @@ enum {
     ID_ED_ADAPTER_EXCL, ID_ED_ADAPTER_TTYPE, ID_ED_ADAPTER_INET6, ID_CMB_ADAPTER_DNSMODE, ID_ED_ADAPTER_RADDR,
 
     // Tab 2 (Service)
-    ID_ED_SVC_NAME = 2200, ID_ED_SVC_DISPLAY,
+    ID_ED_SVC_NAME = 2200, ID_ED_SVC_DISPLAY, ID_ED_KSVC_NAME, ID_ED_KSVC_DISPLAY,
 
     // Tab 3 (Console)
     ID_CMB_LOG_FILTER = 2300, ID_ED_CONSOLE,
@@ -105,6 +105,8 @@ enum HitId {
     HIT_BTN_FETCH_DEPS = 400, HIT_BTN_RESCAN, HIT_BTN_OPEN_LOGS,
     HIT_BTN_NSSM_INSTALL, HIT_BTN_NSSM_START, HIT_BTN_NSSM_STOP,
     HIT_BTN_NSSM_RESTART, HIT_BTN_NSSM_STATUS, HIT_BTN_NSSM_REMOVE,
+    HIT_BTN_KSVC_INSTALL, HIT_BTN_KSVC_START, HIT_BTN_KSVC_STOP,
+    HIT_BTN_KSVC_RESTART, HIT_BTN_KSVC_STATUS, HIT_BTN_KSVC_REMOVE,
 
     // Tab 3 (Console) glossy buttons
     HIT_BTN_CLEAR = 500, HIT_BTN_CON_LOGS,
@@ -270,6 +272,8 @@ void collect_inputs_to_cfg() {
 
     G.cfg.service_name    = get_ed(ID_ED_SVC_NAME);
     G.cfg.service_display = get_ed(ID_ED_SVC_DISPLAY);
+    G.cfg.keeper_service_name    = get_ed(ID_ED_KSVC_NAME);
+    G.cfg.keeper_service_display = get_ed(ID_ED_KSVC_DISPLAY);
 }
 
 void apply_cfg_to_inputs() {
@@ -308,6 +312,8 @@ void apply_cfg_to_inputs() {
 
     set_ed(ID_ED_SVC_NAME, G.cfg.service_name);
     set_ed(ID_ED_SVC_DISPLAY, G.cfg.service_display);
+    set_ed(ID_ED_KSVC_NAME, G.cfg.keeper_service_name);
+    set_ed(ID_ED_KSVC_DISPLAY, G.cfg.keeper_service_display);
 }
 
 bool start_engine() {
@@ -320,7 +326,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.4.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.5.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
@@ -411,7 +417,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.4.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.5.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -449,7 +455,7 @@ void update_child_visibility() {
     show_ids({ID_ED_ADAPTER_NAME, ID_ED_ADAPTER_IP, ID_ED_ADAPTER_MASK, ID_ED_ADAPTER_MTU,
               ID_CMB_ADAPTER_STACK, ID_ED_ADAPTER_METRIC, ID_ED_ADAPTER_UDP_TO, ID_ED_OUTBOUND_IP,
               ID_ED_ADAPTER_EXCL, ID_ED_ADAPTER_TTYPE, ID_ED_ADAPTER_INET6, ID_CMB_ADAPTER_DNSMODE, ID_ED_ADAPTER_RADDR}, G.active_tab == 1);
-    show_ids({ID_ED_SVC_NAME, ID_ED_SVC_DISPLAY}, G.active_tab == 2);
+    show_ids({ID_ED_SVC_NAME, ID_ED_SVC_DISPLAY, ID_ED_KSVC_NAME, ID_ED_KSVC_DISPLAY}, G.active_tab == 2);
     show_ids({ID_CMB_LOG_FILTER, ID_ED_CONSOLE}, G.active_tab == 3);
 }
 
@@ -529,7 +535,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.4", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.5", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Glowing Power Orb
@@ -720,31 +726,45 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawString(guide.c_str(), -1, &fb, RectF(290, 580, 646, 62), nullptr, &tb);
 
     } else if (G.active_tab == 2) {
-        draw_glass_card(g, 272, 18, 686, 185, L"BINARY DEPENDENCIES (./bin/)");
-        draw_status_pill(g, 290, 66, 295, 28,
+        draw_glass_card(g, 272, 14, 686, 152, L"BINARY DEPENDENCIES (./bin/)");
+        draw_status_pill(g, 290, 56, 295, 26,
                          G.bin_wintun_ok ? L"wintun.dll (Virtual Adapter): READY" : L"wintun.dll (Virtual Adapter): MISSING",
                          G.bin_wintun_ok, true);
-        draw_status_pill(g, 600, 66, 336, 28,
+        draw_status_pill(g, 600, 56, 336, 26,
                          G.bin_nssm_ok ? L"nssm.exe (Windows Service): READY" : L"nssm.exe (Windows Service): MISSING",
                          G.bin_nssm_ok, false);
 
-        draw_pill_button(g, 290, 124, 220, 36, L"Fetch Binaries (setup_deps.ps1)", true, G.hover_id == HIT_BTN_FETCH_DEPS);
-        add_hit(HIT_BTN_FETCH_DEPS, 290, 124, 220, 36);
-        draw_pill_button(g, 524, 124, 140, 36, L"Re-scan bin/", false, G.hover_id == HIT_BTN_RESCAN);
-        add_hit(HIT_BTN_RESCAN, 524, 124, 140, 36);
-        draw_pill_button(g, 678, 124, 160, 36, L"Open Logs Folder", false, G.hover_id == HIT_BTN_OPEN_LOGS);
-        add_hit(HIT_BTN_OPEN_LOGS, 678, 124, 160, 36);
-
-        draw_glass_card(g, 272, 220, 686, 235, L"OPTIONAL WINDOWS SERVICE (NSSM)");
-        draw_label(g, 290, 264, L"Service Name");
-        draw_label(g, 550, 264, L"Display Name");
+        draw_pill_button(g, 290, 108, 220, 34, L"Fetch Binaries (setup_deps.ps1)", true, G.hover_id == HIT_BTN_FETCH_DEPS);
+        add_hit(HIT_BTN_FETCH_DEPS, 290, 108, 220, 34);
+        draw_pill_button(g, 524, 108, 140, 34, L"Re-scan bin/", false, G.hover_id == HIT_BTN_RESCAN);
+        add_hit(HIT_BTN_RESCAN, 524, 108, 140, 34);
+        draw_pill_button(g, 678, 108, 160, 34, L"Open Logs Folder", false, G.hover_id == HIT_BTN_OPEN_LOGS);
+        add_hit(HIT_BTN_OPEN_LOGS, 678, 108, 160, 34);
 
         const wchar_t* slbls[] = {L"Install", L"Start", L"Stop", L"Restart", L"Status", L"Remove"};
+
+        // Service 1: GreenTunnel DPI Engine + Routing (--headless)
+        draw_glass_card(g, 272, 180, 686, 222, L"SERVICE 1 — GREENTUNNEL DPI ENGINE + ADAPTER ROUTING (--headless)");
+        draw_label(g, 290, 222, L"Engine Service Name");
+        draw_label(g, 550, 222, L"Display Name");
+        draw_label(g, 290, 280, L"Runs GreenTunnel DPI Proxy (127.0.0.1:8000) + System Proxy + active Wintun L3 routing in background.");
         for (int i = 0; i < 6; ++i) {
             int bx = 290 + i * 108;
             int bid = HIT_BTN_NSSM_INSTALL + i;
-            draw_pill_button(g, static_cast<float>(bx), 344, 98, 36, slbls[i], i == 0, G.hover_id == bid);
-            add_hit(bid, bx, 344, 98, 36);
+            draw_pill_button(g, static_cast<float>(bx), 320, 98, 34, slbls[i], i == 0, G.hover_id == bid);
+            add_hit(bid, bx, 320, 98, 34);
+        }
+
+        // Service 2: Permanent Adapter Keeper (--adapter-keeper)
+        draw_glass_card(g, 272, 416, 686, 232, L"SERVICE 2 — PERMANENT ADAPTER KEEPER (--adapter-keeper)");
+        draw_label(g, 290, 458, L"Keeper Service Name");
+        draw_label(g, 550, 458, L"Display Name");
+        draw_label(g, 290, 516, L"Holds the Wintun adapter permanently in place (greyed-out / red-X when Engine is OFF) with 0% CPU.");
+        for (int i = 0; i < 6; ++i) {
+            int bx = 290 + i * 108;
+            int bid = HIT_BTN_KSVC_INSTALL + i;
+            draw_pill_button(g, static_cast<float>(bx), 556, 98, 34, slbls[i], i == 0, G.hover_id == bid);
+            add_hit(bid, bx, 556, 98, 34);
         }
 
     } else if (G.active_tab == 3) {
@@ -806,6 +826,10 @@ void handle_click(int id) {
         return;
     }
     if (id == HIT_BTN_ADAP_DELETE) {
+        auto nssm = NssmManager::find_nssm(G.app_dir);
+        if (!nssm.empty() && !G.cfg.keeper_service_name.empty()) {
+            NssmManager::run_nssm(nssm, "stop \"" + G.cfg.keeper_service_name + "\"");
+        }
         if (G.running.load()) stop_engine(true);
         else G.wintun.delete_adapter();
         InvalidateRect(G.hwnd, nullptr, FALSE);
@@ -870,7 +894,7 @@ void handle_click(int id) {
         default: break;
     }
 
-    if (id >= HIT_BTN_NSSM_INSTALL && id <= HIT_BTN_NSSM_REMOVE) {
+    if (id >= HIT_BTN_NSSM_INSTALL && id <= HIT_BTN_KSVC_REMOVE) {
         collect_inputs_to_cfg();
         save_config_ini(G.cfg_path, G.cfg);
         auto nssm = NssmManager::find_nssm(G.app_dir);
@@ -878,20 +902,26 @@ void handle_click(int id) {
             log_err("NSSM", "nssm.exe not found in bin\\. Click 'Fetch Binaries' first.");
             return;
         }
-        if (id == HIT_BTN_NSSM_START || id == HIT_BTN_NSSM_RESTART) {
-            if (G.running.load() || G.wintun.exists()) {
-                log_info("NSSM", "Releasing local GUI engine/adapter handle so Windows Service can take over...");
-                stop_engine(true);
+        bool is_keeper = (id >= HIT_BTN_KSVC_INSTALL);
+        const std::string& sname = is_keeper ? G.cfg.keeper_service_name : G.cfg.service_name;
+        const std::string& sdisp = is_keeper ? G.cfg.keeper_service_display : G.cfg.service_display;
+        const std::string args   = is_keeper ? "--adapter-keeper" : "--headless";
+        int op = is_keeper ? (id - HIT_BTN_KSVC_INSTALL) : (id - HIT_BTN_NSSM_INSTALL);
+
+        if (!is_keeper && (op == 1 || op == 3)) {
+            if (G.running.load()) {
+                log_info("NSSM", "Stopping local GUI engine so Engine Service can take over cleanly...");
+                stop_engine(false);
             }
         }
-        if (id == HIT_BTN_NSSM_INSTALL) NssmManager::install(G.app_dir, G.exe_path, G.cfg.service_name, G.cfg.service_display, G.cfg.service_startup);
-        else if (id == HIT_BTN_NSSM_START)   NssmManager::run_nssm(nssm, "start \"" + G.cfg.service_name + "\"");
-        else if (id == HIT_BTN_NSSM_STOP)    NssmManager::run_nssm(nssm, "stop \"" + G.cfg.service_name + "\"");
-        else if (id == HIT_BTN_NSSM_RESTART) NssmManager::run_nssm(nssm, "restart \"" + G.cfg.service_name + "\"");
-        else if (id == HIT_BTN_NSSM_STATUS)  NssmManager::run_nssm(nssm, "status \"" + G.cfg.service_name + "\"");
-        else if (id == HIT_BTN_NSSM_REMOVE)  {
-            NssmManager::run_nssm(nssm, "stop \"" + G.cfg.service_name + "\"");
-            NssmManager::run_nssm(nssm, "remove \"" + G.cfg.service_name + "\" confirm");
+        if (op == 0)      NssmManager::install(G.app_dir, G.exe_path, sname, sdisp, G.cfg.service_startup, args);
+        else if (op == 1) NssmManager::run_nssm(nssm, "start \"" + sname + "\"");
+        else if (op == 2) NssmManager::run_nssm(nssm, "stop \"" + sname + "\"");
+        else if (op == 3) NssmManager::run_nssm(nssm, "restart \"" + sname + "\"");
+        else if (op == 4) NssmManager::run_nssm(nssm, "status \"" + sname + "\"");
+        else if (op == 5) {
+            NssmManager::run_nssm(nssm, "stop \"" + sname + "\"");
+            NssmManager::run_nssm(nssm, "remove \"" + sname + "\" confirm");
         }
     }
 }
@@ -952,9 +982,11 @@ void create_inputs() {
 
     make_edit(290, 310, 650, 24, ID_ED_ADAPTER_EXCL);
 
-    // Tab 2: Service
-    make_edit(290, 286, 240, 24, ID_ED_SVC_NAME);
-    make_edit(550, 286, 380, 24, ID_ED_SVC_DISPLAY);
+    // Tab 2: Dual Services
+    make_edit(290, 242, 240, 24, ID_ED_SVC_NAME);
+    make_edit(550, 242, 380, 24, ID_ED_SVC_DISPLAY);
+    make_edit(290, 478, 240, 24, ID_ED_KSVC_NAME);
+    make_edit(550, 478, 380, 24, ID_ED_KSVC_DISPLAY);
 
     // Tab 3: Console
     HWND clf = make_cmb(380, 60, 132, 140, ID_CMB_LOG_FILTER);
@@ -980,7 +1012,7 @@ void add_tray_icon(HWND hw) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
-    wcsncpy(nid.szTip, L"GreenTunnel Studio C++ v4.4.0 (Right-click for menu)", 127);
+    wcsncpy(nid.szTip, L"GreenTunnel Studio C++ v4.5.0 (Right-click for menu)", 127);
     if (Shell_NotifyIconW(NIM_ADD, &nid)) G.tray_added = true;
 }
 
@@ -1148,9 +1180,57 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     G.sys_proxy.set_snapshot_path(G.app_dir / "system_proxy_snapshot.ini");
     G.sys_proxy.recover_if_stranded();
 
+    // Permanent Adapter Keeper Windows Service mode (Service #2)
+    // Holds the Wintun adapter handle open forever with 0% CPU so it stays visible (greyed-out when Engine is OFF).
+    if (lpCmdLine && std::wstring(lpCmdLine).find(L"--adapter-keeper") != std::wstring::npos) {
+        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.5.0...");
+        HANDLE kmu = CreateMutexW(nullptr, TRUE, L"Global\\GreenTunnelAdapterKeeperMutex");
+        if (kmu && GetLastError() == ERROR_ALREADY_EXISTS) {
+            log_warn("KEEPER", "Adapter Keeper Service already running — exiting duplicate.");
+            CloseHandle(kmu);
+            GdiplusShutdown(gdip_token);
+            WSACleanup();
+            return 0;
+        }
+
+        WNDCLASSW kwc{};
+        kwc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_QUERYENDSESSION) {
+                G.wintun.delete_adapter();
+                if (msg == WM_CLOSE) DestroyWindow(hw);
+                return 1;
+            }
+            if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+            return DefWindowProcW(hw, msg, wp, lp);
+        };
+        kwc.hInstance = hInst;
+        kwc.lpszClassName = L"GreenTunnelKeeperHiddenWnd";
+        RegisterClassW(&kwc);
+        HWND hKeepWnd = CreateWindowExW(0, kwc.lpszClassName, L"GreenTunnelAdapterKeeper",
+                                        WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+
+        if (G.wintun.ensure_adapter(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
+                                    G.cfg.adapter_mtu, G.cfg.adapter_route_metric,
+                                    G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6)) {
+            log_info("KEEPER", "Permanent adapter '" + G.cfg.adapter_name + "' (" + G.cfg.adapter_tunnel_type +
+                               " Tunnel) is LOCKED IN PLACE (greyed-out until Engine starts).");
+            MSG km{};
+            while (GetMessageW(&km, nullptr, 0, 0) > 0) {
+                TranslateMessage(&km);
+                DispatchMessageW(&km);
+            }
+        }
+        G.wintun.delete_adapter();
+        if (hKeepWnd && IsWindow(hKeepWnd)) DestroyWindow(hKeepWnd);
+        if (kmu) { ReleaseMutex(kmu); CloseHandle(kmu); }
+        GdiplusShutdown(gdip_token);
+        WSACleanup();
+        return 0;
+    }
+
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.4.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.5.0 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
         G.sys_proxy.recover_if_stranded();
 
@@ -1205,7 +1285,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.4.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.5.0 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1237,7 +1317,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.4.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.5.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     if (G.cfg.close_to_tray) add_tray_icon(G.hwnd);
