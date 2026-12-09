@@ -20,6 +20,7 @@
 #include "config.hpp"
 #include "dns_resolver.hpp"
 #include "dpi_engine.hpp"
+#include "process_excluder.hpp"
 #include "trace_logger.hpp"
 
 #ifndef IP_UNICAST_IF
@@ -143,7 +144,7 @@ private:
         return std::string(buf) + ":" + std::to_string(ntohs(sa.sin_port));
     }
 
-    SOCKET connect_upstream(const std::string& raw_host, uint16_t port, uint64_t cid) {
+    SOCKET connect_upstream(const std::string& raw_host, uint16_t port, uint64_t cid, bool bypass_dpi = false) {
         std::string host = raw_host;
         if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
             host = host.substr(1, host.size() - 2);
@@ -151,11 +152,11 @@ private:
         std::string ip = host;
         in_addr tmp{};
         if (inet_pton(AF_INET, host.c_str(), &tmp) != 1) {
-            if ((cfg_.dns_mode == "doh" || cfg_.dns_mode == "dot") && dns_) {
+            if (!bypass_dpi && (cfg_.dns_mode == "doh" || cfg_.dns_mode == "dot") && dns_) {
                 ip = dns_->resolve_ipv4(host, cid);
             }
             if ((ip.empty() || inet_pton(AF_INET, ip.c_str(), &tmp) != 1) &&
-                (!cfg_.strict_encrypted_dns || cfg_.dns_mode == "plain")) {
+                (bypass_dpi || !cfg_.strict_encrypted_dns || cfg_.dns_mode == "plain")) {
                 addrinfo hints{}, *res = nullptr;
                 hints.ai_family = AF_INET;
                 hints.ai_socktype = SOCK_STREAM;
@@ -210,9 +211,9 @@ private:
         return up;
     }
 
-    void relay_bidirectional(SOCKET client, SOCKET upstream, uint64_t cid, const std::vector<uint8_t>& first_tx) {
+    void relay_bidirectional(SOCKET client, SOCKET upstream, uint64_t cid, const std::vector<uint8_t>& first_tx, bool bypass_dpi = false) {
         auto send_first = [&](const uint8_t* data, size_t len) -> bool {
-            auto frags = DpiEngine::build_fragments(data, len, cfg_.dpi_enabled,
+            auto frags = DpiEngine::build_fragments(data, len, cfg_.dpi_enabled && !bypass_dpi,
                                                     cfg_.fragment_size, cfg_.tls_records, cfg_.sni_midpoint_split);
             for (size_t i = 0; i < frags.size(); ++i) {
                 if (!send_all(upstream, frags[i].data(), frags[i].size())) return false;
@@ -300,6 +301,22 @@ private:
 
         std::string peer = sock_endpoint(c, false);
         std::string loc  = sock_endpoint(c, true);
+        bool bypass_dpi = false;
+        std::string client_proc;
+        {
+            sockaddr_in psa{}, lsa{};
+            int plen = sizeof(psa), llen = sizeof(lsa);
+            if (getpeername(c, reinterpret_cast<sockaddr*>(&psa), &plen) == 0 &&
+                getsockname(c, reinterpret_cast<sockaddr*>(&lsa), &llen) == 0) {
+                client_proc = ProcessExcluder::resolve_client_process_name(
+                    psa.sin_addr.s_addr, ntohs(psa.sin_port), ntohs(lsa.sin_port));
+                if (!client_proc.empty() && ProcessExcluder::instance().is_excluded(client_proc)) {
+                    bypass_dpi = true;
+                    log_info("EXCLUDE", "[conn=" + std::to_string(cid) + "] Excluded process '" +
+                                        client_proc + "' -> bypassing DPI & DoH (direct passthrough)");
+                }
+            }
+        }
         uint8_t b0 = 0;
         if (recv(c, reinterpret_cast<char*>(&b0), 1, 0) != 1) { closesocket(c); return; }
 
@@ -346,7 +363,7 @@ private:
             uint16_t port = (uint16_t(pbuf[0]) << 8) | pbuf[1];
             log_trace("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS5 " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
 
-            SOCKET up = connect_upstream(host, port, cid);
+            SOCKET up = connect_upstream(host, port, cid, bypass_dpi);
             if (up == INVALID_SOCKET) {
                 uint8_t fail[10] = {0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
                 send_all(c, fail, 10);
@@ -354,7 +371,7 @@ private:
                 return;
             }
             uint8_t ok[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
-            if (send_all(c, ok, 10)) relay_bidirectional(c, up, cid, {});
+            if (send_all(c, ok, 10)) relay_bidirectional(c, up, cid, {}, bypass_dpi);
             closesocket(up);
             closesocket(c);
             return;
@@ -376,7 +393,7 @@ private:
                 host = buf;
             }
             log_trace("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS4a " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
-            SOCKET up = connect_upstream(host, port, cid);
+            SOCKET up = connect_upstream(host, port, cid, bypass_dpi);
             if (up == INVALID_SOCKET) {
                 uint8_t fail[8] = {0x00, 0x5B, 0, 0, 0, 0, 0, 0};
                 send_all(c, fail, 8);
@@ -384,7 +401,7 @@ private:
                 return;
             }
             uint8_t ok[8] = {0x00, 0x5A, hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]};
-            if (send_all(c, ok, 8)) relay_bidirectional(c, up, cid, {});
+            if (send_all(c, ok, 8)) relay_bidirectional(c, up, cid, {}, bypass_dpi);
             closesocket(up);
             closesocket(c);
             return;
@@ -416,7 +433,7 @@ private:
                 try { port = static_cast<uint16_t>(std::stoi(target.substr(col + 1))); } catch (...) {}
             }
             log_trace("PROXY", "[conn=" + std::to_string(cid) + "] HTTP CONNECT " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
-            SOCKET up = connect_upstream(host, port, cid);
+            SOCKET up = connect_upstream(host, port, cid, bypass_dpi);
             if (up == INVALID_SOCKET) {
                 const char* err = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
                 send_all(c, reinterpret_cast<const uint8_t*>(err), std::strlen(err));
@@ -425,7 +442,7 @@ private:
             }
             const char* ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
             if (send_all(c, reinterpret_cast<const uint8_t*>(ok), std::strlen(ok))) {
-                relay_bidirectional(c, up, cid, {});
+                relay_bidirectional(c, up, cid, {}, bypass_dpi);
             }
             closesocket(up);
             closesocket(c);
@@ -455,11 +472,11 @@ private:
         }
         if (!host.empty()) {
             log_trace("PROXY", "[conn=" + std::to_string(cid) + "] HTTP " + method + " " + peer + " -> " + loc + " host=" + host + ":" + std::to_string(port));
-            SOCKET up = connect_upstream(host, port, cid);
+            SOCKET up = connect_upstream(host, port, cid, bypass_dpi);
             if (up != INVALID_SOCKET) {
                 std::string rewritten = rewrite_plain_http_request(req);
                 std::vector<uint8_t> first(rewritten.begin(), rewritten.end());
-                relay_bidirectional(c, up, cid, first);
+                relay_bidirectional(c, up, cid, first, bypass_dpi);
                 closesocket(up);
             }
         }

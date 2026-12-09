@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.6.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.7.0
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -43,7 +43,9 @@
 #include "gui_renderer.hpp"
 #include "keeper_state.hpp"
 #include "nssm_manager.hpp"
+#include "process_excluder.hpp"
 #include "proxy_server.hpp"
+#include "tray_popup.hpp"
 #include "system_proxy.hpp"
 #include "trace_logger.hpp"
 #include "wintun_adapter.hpp"
@@ -59,6 +61,7 @@ constexpr int SIDEBAR_W = 250;
 
 enum {
     WM_APP_LOG = WM_APP + 1,
+    WM_APP_TRAY = WM_APP + 2,
     TIMER_STATS = 1,
 
     // Tab 0 (GreenTunnel) native inputs
@@ -131,6 +134,9 @@ struct AppState {
     std::unique_ptr<WintunTunRouter> tun_router;
     std::unique_ptr<MixedProxyServer> proxy;
     SystemProxyManager sys_proxy;
+    TrayControlPopup tray_popup;
+    bool tray_added = false;
+    HICON tray_icon = nullptr;
     HANDLE engine_mutex = nullptr;
     std::atomic<bool> running{false};
 
@@ -323,7 +329,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.6.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.7.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
@@ -389,7 +395,7 @@ bool start_engine() {
 
     // 3. GreenTunnel v3 Crash-Safe Ephemeral System Proxy
     if (G.cfg.system_proxy) {
-        G.sys_proxy.enable(G.cfg.host, G.cfg.proxy_port);
+        G.sys_proxy.enable(G.cfg.host, G.cfg.proxy_port, ProcessExcluder::instance().build_known_game_bypass_suffix());
     }
 
     G.running = true;
@@ -423,7 +429,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.6.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.7.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -541,7 +547,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.6", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.7", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Glowing Power Orb
@@ -853,7 +859,7 @@ void handle_click(int id) {
         case HIT_TGL_SYSPROXY:
             toggle_and_save(G.cfg.system_proxy, "system_proxy");
             if (G.running.load()) {
-                if (G.cfg.system_proxy) G.sys_proxy.enable(G.cfg.host, G.cfg.proxy_port);
+                if (G.cfg.system_proxy) G.sys_proxy.enable(G.cfg.host, G.cfg.proxy_port, ProcessExcluder::instance().build_known_game_bypass_suffix());
                 else G.sys_proxy.restore();
                 InvalidateRect(G.hwnd, nullptr, FALSE);
             }
@@ -1007,6 +1013,52 @@ void create_inputs() {
 }
 
 
+
+HICON create_colored_tray_icon() {
+    Gdiplus::Bitmap bmp(32, 32, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+    Gdiplus::LinearGradientBrush bg(Gdiplus::PointF(0, 0), Gdiplus::PointF(32, 32),
+                                    Gdiplus::Color(255, 16, 185, 129), Gdiplus::Color(255, 6, 95, 70));
+    g.FillEllipse(&bg, 1, 1, 30, 30);
+    Gdiplus::Pen rim(Gdiplus::Color(255, 110, 231, 183), 2.0f);
+    g.DrawEllipse(&rim, 2, 2, 28, 28);
+    Gdiplus::Pen arch(Gdiplus::Color(255, 240, 253, 244), 3.0f);
+    g.DrawArc(&arch, 9, 8, 14, 14, 180.0f, 180.0f);
+    g.DrawLine(&arch, 9, 15, 9, 23);
+    g.DrawLine(&arch, 23, 15, 23, 23);
+    HICON hIcon = nullptr;
+    bmp.GetHICON(&hIcon);
+    return hIcon;
+}
+
+void add_control_tray_icon(HWND hw) {
+    if (G.tray_added) return;
+    G.tray_icon = create_colored_tray_icon();
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hw;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = G.tray_icon ? G.tray_icon : LoadIconW(nullptr, IDI_SHIELD);
+    wcsncpy(nid.szTip, L"GreenTunnel Engine Control & Process Exclusions (Click to open)", 127);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) G.tray_added = true;
+}
+
+void remove_control_tray_icon(HWND hw) {
+    if (G.tray_added) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hw;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        G.tray_added = false;
+    }
+    if (G.tray_icon) { DestroyIcon(G.tray_icon); G.tray_icon = nullptr; }
+}
+
 void enable_win11_dark_chrome(HWND hw) {
     HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
     if (!hDwm) return;
@@ -1079,6 +1131,16 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_APP_LOG: rerender_console(); return 0;
+        case WM_APP_TRAY:
+            if (lp == WM_LBUTTONUP || lp == WM_RBUTTONUP) {
+                G.tray_popup.toggle_visible();
+            } else if (lp == WM_LBUTTONDBLCLK) {
+                G.tray_popup.hide();
+                ShowWindow(hw, SW_SHOW);
+                ShowWindow(hw, SW_RESTORE);
+                SetForegroundWindow(hw);
+            }
+            return 0;
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
             stop_engine(true);
@@ -1090,6 +1152,8 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             KillTimer(hw, TIMER_STATS);
+            G.tray_popup.destroy();
+            remove_control_tray_icon(hw);
             PostQuitMessage(0);
             return 0;
     }
@@ -1114,13 +1178,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     G.cfg      = load_config_ini(G.cfg_path);
 
     TraceLogger::instance().init(G.app_dir / G.cfg.log_dir);
+    ProcessExcluder::instance().init(G.app_dir);
     G.sys_proxy.set_snapshot_path(G.app_dir / "system_proxy_snapshot.ini");
     G.sys_proxy.recover_if_stranded();
 
     // Permanent Adapter Keeper Windows Service mode (Service #2)
     // Holds the Wintun adapter handle open forever with 0% CPU so it stays visible (greyed-out when Engine is OFF).
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--adapter-keeper") != std::wstring::npos) {
-        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.6.0...");
+        log_info("KEEPER", "Starting Permanent Wintun Adapter Keeper Service v4.7.0...");
         HANDLE kmu = CreateMutexW(nullptr, TRUE, L"Global\\GreenTunnelAdapterKeeperMutex");
         if (kmu && GetLastError() == ERROR_ALREADY_EXISTS) {
             log_warn("KEEPER", "Adapter Keeper Service already running — exiting duplicate.");
@@ -1171,7 +1236,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.6.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.7.0 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
         G.sys_proxy.recover_if_stranded();
 
@@ -1226,7 +1291,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.6.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.7.0 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1249,9 +1314,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.6.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.7.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
+    G.tray_popup.init(
+        hInst, G.hwnd, G.app_dir, G.exe_path, &G.cfg,
+        []() { ShowWindow(G.hwnd, SW_SHOW); ShowWindow(G.hwnd, SW_RESTORE); SetForegroundWindow(G.hwnd); },
+        []() {
+            if (G.sys_proxy.is_active()) {
+                G.sys_proxy.update_bypass_list(ProcessExcluder::instance().build_known_game_bypass_suffix());
+            }
+        },
+        []() { if (G.running.load()) stop_engine(false); });
+    add_control_tray_icon(G.hwnd);
     ShowWindow(G.hwnd, nCmdShow);
     UpdateWindow(G.hwnd);
 

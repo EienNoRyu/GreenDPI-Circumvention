@@ -54,7 +54,7 @@ public:
         }
     }
 
-    bool enable(const std::string& host, int port) {
+    bool enable(const std::string& host, int port, const std::string& extra_bypass = "") {
         if (active_) return true;
 
         std::vector<std::string> targets;
@@ -84,6 +84,8 @@ public:
         std::string target = (host.empty() || host == "0.0.0.0") ? "127.0.0.1" : host;
         std::string server = target + ":" + std::to_string(port);
         std::string bypass = "localhost;127.0.0.1;::1;10.77.0.*;<local>";
+        if (!extra_bypass.empty()) bypass += ";" + extra_bypass;
+        last_host_ = host; last_port_ = port; last_targets_ = targets;
 
         int applied = 0;
         for (const auto& sid : targets) {
@@ -130,6 +132,23 @@ public:
         log_info("SYSPROXY", "Restored original Windows System Proxy settings cleanly (" +
                              std::to_string(snaps_.size()) + " hive(s)).");
         snaps_.clear();
+    }
+
+    void update_bypass_list(const std::string& extra_bypass) {
+        if (!active_) return;
+        std::string bypass = "localhost;127.0.0.1;::1;10.77.0.*;<local>";
+        if (!extra_bypass.empty()) bypass += ";" + extra_bypass;
+        std::wstring wbyp(bypass.begin(), bypass.end());
+        for (const auto& sid : last_targets_) {
+            HKEY hKey = open_hive_key(sid, KEY_SET_VALUE);
+            if (!hKey) continue;
+            RegSetValueExW(hKey, L"ProxyOverride", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(wbyp.c_str()),
+                           static_cast<DWORD>((wbyp.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hKey);
+        }
+        notify_wininet();
+        log_info("SYSPROXY", "Updated ProxyOverride bypass list (" + std::to_string(bypass.size()) + " chars).");
     }
 
     bool is_active() const { return active_; }
@@ -284,6 +303,9 @@ private:
     bool service_mode_ = false;
     std::vector<HiveSnapshot> snaps_;
     bool active_ = false;
+    std::string last_host_;
+    int last_port_ = 8000;
+    std::vector<std::string> last_targets_;
 };
 
 }  // namespace sgr
