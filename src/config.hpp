@@ -1,5 +1,5 @@
 #pragma once
-// config.hpp — Full GreenTunnel v3 + sing-box-style Wintun Adapter Profile + NSSM Service configuration.
+// config.hpp — Full GreenTunnel v3 + Complete sing-box-style Wintun Adapter Profile + Tray & NSSM Service config.
 
 #include <algorithm>
 #include <cctype>
@@ -36,26 +36,31 @@ struct AppConfig {
     bool strict_encrypted_dns   = true;
     int dns_cache_size          = 2048;
 
-    // --- GreenTunnel v3 Startup & Diagnostics ---
+    // --- GreenTunnel v3 Startup & Tray ---
     bool turn_on_at_launch      = false;
     bool launch_at_login        = false;
+    bool close_to_tray          = true;   // Keep tray resident so greyed-out Wintun adapter stays present when closed
     std::string log_level       = "info";
     std::string log_dir         = "logs";
 
-    // --- sing-box-style Wintun Virtual Adapter Profile ---
+    // --- Complete sing-box-style Wintun Virtual Adapter Profile ---
     bool adapter_enabled        = true;
-    bool adapter_persist        = true;   // Keep adapter present even when engine is stopped
+    bool adapter_persist        = true;   // Keep adapter greyed-out/disconnected when engine is OFF
     std::string adapter_name    = "DPI Circumvention";
+    std::string adapter_tunnel_type = "GreenTunnel"; // Wintun Device Description (removes hardcoded "SingGreenRouter Tunnel")
     std::string adapter_ip      = "10.77.0.1";
     std::string adapter_mask    = "255.255.255.252";
+    std::string adapter_inet6   = "";     // Optional IPv6 CIDR (sing-box: address / inet6_address)
     int adapter_mtu             = 1500;   // sing-box: mtu (1280..9000)
     std::string adapter_stack   = "mixed";// sing-box: stack ("mixed" | "system" | "gvisor")
+    std::string adapter_dns_mode= "disabled"; // sing-box: dns_mode ("disabled" | "native" | "hijack")
     int adapter_route_metric    = 9999;   // interface metric (9999 = Proxifier-selective, 5 = global)
     int adapter_udp_timeout     = 60;     // sing-box: udp_timeout (seconds)
-    bool adapter_auto_route     = false;  // sing-box: auto_route (split-default global routing)
+    bool adapter_auto_route     = false;  // sing-box: auto_route
     bool adapter_strict_route   = false;  // sing-box: strict_route
-    bool adapter_sniff          = true;   // sing-box: sniff (TLS SNI / HTTP Host inspection)
+    bool adapter_sniff          = true;   // sing-box: sniff
     bool adapter_endpoint_nat   = true;   // sing-box: endpoint_independent_nat
+    std::string adapter_route_address = ""; // sing-box: route_address (optional include CIDRs)
     std::string adapter_exclude_cidrs = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
     std::string outbound_ip     = "";
     bool allow_lan              = false;
@@ -134,22 +139,27 @@ inline AppConfig load_config_ini(const std::filesystem::path& path) {
 
     c.turn_on_at_launch    = parse_bool(get("turn_on_at_launch", "0"), c.turn_on_at_launch);
     c.launch_at_login      = parse_bool(get("launch_at_login", "0"), c.launch_at_login);
+    c.close_to_tray        = parse_bool(get("close_to_tray", "1"), c.close_to_tray);
     c.log_level            = get("log_level", c.log_level);
     c.log_dir              = get("log_dir", c.log_dir);
 
     c.adapter_enabled      = parse_bool(get("adapter_enabled", "1"), c.adapter_enabled);
     c.adapter_persist      = parse_bool(get("adapter_persist", "1"), c.adapter_persist);
     c.adapter_name         = get("adapter_name", c.adapter_name);
+    c.adapter_tunnel_type  = get("adapter_tunnel_type", c.adapter_tunnel_type);
     c.adapter_ip           = get("adapter_ip", c.adapter_ip);
     c.adapter_mask         = get("adapter_mask", c.adapter_mask);
+    c.adapter_inet6        = get("adapter_inet6", c.adapter_inet6);
     c.adapter_mtu          = std::clamp(parse_int(get("adapter_mtu", "1500"), 1500), 1280, 9000);
     c.adapter_stack        = get("adapter_stack", c.adapter_stack);
+    c.adapter_dns_mode     = get("adapter_dns_mode", c.adapter_dns_mode);
     c.adapter_route_metric = std::clamp(parse_int(get("adapter_route_metric", "9999"), 9999), 1, 9999);
     c.adapter_udp_timeout  = std::clamp(parse_int(get("adapter_udp_timeout", "60"), 60), 10, 600);
     c.adapter_auto_route   = parse_bool(get("adapter_auto_route", "0"), c.adapter_auto_route);
     c.adapter_strict_route = parse_bool(get("adapter_strict_route", "0"), c.adapter_strict_route);
     c.adapter_sniff        = parse_bool(get("adapter_sniff", "1"), c.adapter_sniff);
     c.adapter_endpoint_nat = parse_bool(get("adapter_endpoint_nat", "1"), c.adapter_endpoint_nat);
+    c.adapter_route_address= get("adapter_route_address", c.adapter_route_address);
     c.adapter_exclude_cidrs= get("adapter_exclude_cidrs", c.adapter_exclude_cidrs);
     c.outbound_ip          = get("outbound_ip", c.outbound_ip);
     c.allow_lan            = parse_bool(get("allow_lan", "0"), c.allow_lan);
@@ -185,22 +195,27 @@ inline bool save_config_ini(const std::filesystem::path& path, const AppConfig& 
     f << "dns_cache_size=" << c.dns_cache_size << "\n";
     f << "turn_on_at_launch=" << (c.turn_on_at_launch ? 1 : 0) << "\n";
     f << "launch_at_login=" << (c.launch_at_login ? 1 : 0) << "\n";
+    f << "close_to_tray=" << (c.close_to_tray ? 1 : 0) << "\n";
     f << "log_level=" << c.log_level << "\n";
     f << "log_dir=" << c.log_dir << "\n\n";
     f << "[Adapter]\n";
     f << "adapter_enabled=" << (c.adapter_enabled ? 1 : 0) << "\n";
     f << "adapter_persist=" << (c.adapter_persist ? 1 : 0) << "\n";
     f << "adapter_name=" << c.adapter_name << "\n";
+    f << "adapter_tunnel_type=" << c.adapter_tunnel_type << "\n";
     f << "adapter_ip=" << c.adapter_ip << "\n";
     f << "adapter_mask=" << c.adapter_mask << "\n";
+    f << "adapter_inet6=" << c.adapter_inet6 << "\n";
     f << "adapter_mtu=" << c.adapter_mtu << "\n";
     f << "adapter_stack=" << c.adapter_stack << "\n";
+    f << "adapter_dns_mode=" << c.adapter_dns_mode << "\n";
     f << "adapter_route_metric=" << c.adapter_route_metric << "\n";
     f << "adapter_udp_timeout=" << c.adapter_udp_timeout << "\n";
     f << "adapter_auto_route=" << (c.adapter_auto_route ? 1 : 0) << "\n";
     f << "adapter_strict_route=" << (c.adapter_strict_route ? 1 : 0) << "\n";
     f << "adapter_sniff=" << (c.adapter_sniff ? 1 : 0) << "\n";
     f << "adapter_endpoint_nat=" << (c.adapter_endpoint_nat ? 1 : 0) << "\n";
+    f << "adapter_route_address=" << c.adapter_route_address << "\n";
     f << "adapter_exclude_cidrs=" << c.adapter_exclude_cidrs << "\n";
     f << "outbound_ip=" << c.outbound_ip << "\n";
     f << "allow_lan=" << (c.allow_lan ? 1 : 0) << "\n";

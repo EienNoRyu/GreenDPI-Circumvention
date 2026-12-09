@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.3.0
+// main_gui.cpp — GreenTunnel Studio C++ v4.4.0
 // Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + sing-box-style Persistent Wintun Adapter + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -58,6 +58,8 @@ constexpr int SIDEBAR_W = 250;
 
 enum {
     WM_APP_LOG = WM_APP + 1,
+    WM_APP_TRAY = WM_APP + 2,
+    ID_TRAY_OPEN = 3001, ID_TRAY_TOGGLE, ID_TRAY_DEL_ADAP, ID_TRAY_EXIT,
     TIMER_STATS = 1,
 
     // Tab 0 (GreenTunnel) native inputs
@@ -69,7 +71,7 @@ enum {
     // Tab 1 (sing-box-style Adapter Profile) native inputs
     ID_ED_ADAPTER_NAME = 2100, ID_ED_ADAPTER_IP, ID_ED_ADAPTER_MASK, ID_ED_ADAPTER_MTU,
     ID_CMB_ADAPTER_STACK, ID_ED_ADAPTER_METRIC, ID_ED_ADAPTER_UDP_TO, ID_ED_OUTBOUND_IP,
-    ID_ED_ADAPTER_EXCL,
+    ID_ED_ADAPTER_EXCL, ID_ED_ADAPTER_TTYPE, ID_ED_ADAPTER_INET6, ID_CMB_ADAPTER_DNSMODE, ID_ED_ADAPTER_RADDR,
 
     // Tab 2 (Service)
     ID_ED_SVC_NAME = 2200, ID_ED_SVC_DISPLAY,
@@ -95,7 +97,7 @@ enum HitId {
     HIT_TGL_SNI_MID, HIT_TGL_STRICT_DNS, HIT_TGL_AUTO_ON, HIT_TGL_LOGIN,
 
     // Tab 1 (sing-box-style Adapter) pill toggles & manual lifecycle buttons
-    HIT_TGL_ADAPTER = 300, HIT_TGL_PERSIST, HIT_TGL_AUTO_ROUTE, HIT_TGL_STRICT_ROUTE,
+    HIT_TGL_ADAPTER = 300, HIT_TGL_PERSIST, HIT_TGL_TRAY, HIT_TGL_AUTO_ROUTE, HIT_TGL_STRICT_ROUTE,
     HIT_TGL_SNIFF, HIT_TGL_EP_NAT, HIT_TGL_FIREWALL, HIT_TGL_ALLOW_LAN,
     HIT_BTN_ADAP_CREATE = 320, HIT_BTN_ADAP_DELETE,
 
@@ -137,6 +139,8 @@ struct AppState {
     std::vector<HitRegion> hits;
     bool bin_wintun_ok = false;
     bool bin_nssm_ok = false;
+    bool tray_added = false;
+    bool force_exit = false;
 
     HFONT font_ui = nullptr;
     HFONT font_mono = nullptr;
@@ -257,6 +261,12 @@ void collect_inputs_to_cfg() {
     G.cfg.adapter_udp_timeout  = std::clamp(parse_int(get_ed(ID_ED_ADAPTER_UDP_TO), 60), 10, 600);
     G.cfg.outbound_ip          = get_ed(ID_ED_OUTBOUND_IP);
     G.cfg.adapter_exclude_cidrs= get_ed(ID_ED_ADAPTER_EXCL);
+    G.cfg.adapter_tunnel_type  = get_ed(ID_ED_ADAPTER_TTYPE);
+    G.cfg.adapter_inet6        = get_ed(ID_ED_ADAPTER_INET6);
+    G.cfg.adapter_route_address= get_ed(ID_ED_ADAPTER_RADDR);
+    static const char* adns[] = {"disabled", "native", "hijack"};
+    int adi = static_cast<int>(SendMessageW(GetDlgItem(G.hwnd, ID_CMB_ADAPTER_DNSMODE), CB_GETCURSEL, 0, 0));
+    if (adi >= 0 && adi < 3) G.cfg.adapter_dns_mode = adns[adi];
 
     G.cfg.service_name    = get_ed(ID_ED_SVC_NAME);
     G.cfg.service_display = get_ed(ID_ED_SVC_DISPLAY);
@@ -290,6 +300,11 @@ void apply_cfg_to_inputs() {
     set_ed(ID_ED_ADAPTER_UDP_TO, std::to_string(G.cfg.adapter_udp_timeout));
     set_ed(ID_ED_OUTBOUND_IP, G.cfg.outbound_ip);
     set_ed(ID_ED_ADAPTER_EXCL, G.cfg.adapter_exclude_cidrs);
+    set_ed(ID_ED_ADAPTER_TTYPE, G.cfg.adapter_tunnel_type);
+    set_ed(ID_ED_ADAPTER_INET6, G.cfg.adapter_inet6);
+    set_ed(ID_ED_ADAPTER_RADDR, G.cfg.adapter_route_address);
+    int adi = (G.cfg.adapter_dns_mode == "native") ? 1 : (G.cfg.adapter_dns_mode == "hijack" ? 2 : 0);
+    SendMessageW(GetDlgItem(G.hwnd, ID_CMB_ADAPTER_DNSMODE), CB_SETCURSEL, adi, 0);
 
     set_ed(ID_ED_SVC_NAME, G.cfg.service_name);
     set_ed(ID_ED_SVC_DISPLAY, G.cfg.service_display);
@@ -305,7 +320,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.3.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.4.0 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, stack=" + G.cfg.adapter_stack +
                        ", mtu=" + std::to_string(G.cfg.adapter_mtu) + ", persist_adapter=" +
                        std::string(G.cfg.adapter_persist ? "ON" : "OFF") + ")...");
@@ -340,7 +355,7 @@ bool start_engine() {
                            }
                            if (G.tun_router) G.tun_router->handle_ip_packet(p, n);
                        },
-                       G.cfg.adapter_mtu, G.cfg.adapter_route_metric);
+                       G.cfg.adapter_mtu, G.cfg.adapter_route_metric, G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6);
     }
 
     // 2. Start GreenTunnel v3 Core Engine on 127.0.0.1:<port>
@@ -396,7 +411,7 @@ void run_nyaa_test() {
     std::thread([loop_ep, adap_ep, adap_on]() {
         auto probe = [](const std::string& label, const std::string& ep) {
             std::wstring pw(ep.begin(), ep.end());
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.3.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.4.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                                        pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
@@ -433,7 +448,7 @@ void update_child_visibility() {
               ID_ED_DOT_HOST, ID_ED_DOT_PORT, ID_ED_PLAIN_DNS}, G.active_tab == 0);
     show_ids({ID_ED_ADAPTER_NAME, ID_ED_ADAPTER_IP, ID_ED_ADAPTER_MASK, ID_ED_ADAPTER_MTU,
               ID_CMB_ADAPTER_STACK, ID_ED_ADAPTER_METRIC, ID_ED_ADAPTER_UDP_TO, ID_ED_OUTBOUND_IP,
-              ID_ED_ADAPTER_EXCL}, G.active_tab == 1);
+              ID_ED_ADAPTER_EXCL, ID_ED_ADAPTER_TTYPE, ID_ED_ADAPTER_INET6, ID_CMB_ADAPTER_DNSMODE, ID_ED_ADAPTER_RADDR}, G.active_tab == 1);
     show_ids({ID_ED_SVC_NAME, ID_ED_SVC_DISPLAY}, G.active_tab == 2);
     show_ids({ID_CMB_LOG_FILTER, ID_ED_CONSOLE}, G.active_tab == 3);
 }
@@ -514,7 +529,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.3", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.4", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Glowing Power Orb
@@ -622,82 +637,87 @@ void render_window(HDC hdc, int w, int h) {
         add_hit(HIT_TGL_LOGIN, 550, 600, 260, 30);
 
     } else if (G.active_tab == 1) {
-        // Card 1: Full sing-box-style TUN Adapter Profile + Persistent Lifecycle Controls
-        draw_glass_card(g, 272, 16, 686, 446, L"SING-BOX STYLE TUN ADAPTER PROFILE (NATIVE WINTUN)");
+        draw_glass_card(g, 272, 14, 686, 514, L"SING-BOX STYLE TUN ADAPTER PROFILE (NATIVE WINTUN)");
 
-        // Row 1: Enable + Persist toggles
-        draw_toggle_switch(g, 290, 58, G.cfg.adapter_enabled, G.hover_id == HIT_TGL_ADAPTER,
-                           L"Enable Virtual Adapter");
-        add_hit(HIT_TGL_ADAPTER, 290, 54, 245, 30);
+        // Row 1: Enable + Persist + Close-to-Tray toggles
+        draw_toggle_switch(g, 290, 52, G.cfg.adapter_enabled, G.hover_id == HIT_TGL_ADAPTER, L"Enable Adapter");
+        add_hit(HIT_TGL_ADAPTER, 290, 48, 175, 30);
 
-        draw_toggle_switch(g, 560, 58, G.cfg.adapter_persist, G.hover_id == HIT_TGL_PERSIST,
-                           L"Keep Adapter When Stopped (No Auto-Delete)");
-        add_hit(HIT_TGL_PERSIST, 560, 54, 380, 30);
+        draw_toggle_switch(g, 480, 52, G.cfg.adapter_persist, G.hover_id == HIT_TGL_PERSIST, L"Keep Greyed-Out When OFF");
+        add_hit(HIT_TGL_PERSIST, 480, 48, 245, 30);
 
-        // Row 2: Live Adapter Status Pill + Manual Create/Attach & Delete Buttons
+        draw_toggle_switch(g, 740, 52, G.cfg.close_to_tray, G.hover_id == HIT_TGL_TRAY, L"Close to Tray");
+        add_hit(HIT_TGL_TRAY, 740, 48, 180, 30);
+
+        // Row 2: Live Status Pill + Create/Attach & Delete Buttons
         std::wstring st_txt = G.wintun.exists()
-            ? to_w("Status: PRESENT '" + G.wintun.adapter_name() + "' (ifIndex=" + std::to_string(G.wintun.if_index()) + ")")
-            : L"Status: NOT CREATED (No active adapter)";
-        draw_status_pill(g, 290, 96, 336, 28, st_txt.c_str(), G.wintun.exists(), true);
+            ? to_w("Adapter: " + std::string(G.wintun.is_up() ? "UP" : "IDLE") + " '" + G.wintun.adapter_name() +
+                   "' (ifIndex=" + std::to_string(G.wintun.if_index()) + ")")
+            : L"Adapter: NOT CREATED";
+        draw_status_pill(g, 290, 88, 336, 28, st_txt.c_str(), G.wintun.exists(), true);
 
-        draw_pill_button(g, 640, 94, 150, 32, L"Create / Attach", true, G.hover_id == HIT_BTN_ADAP_CREATE);
-        add_hit(HIT_BTN_ADAP_CREATE, 640, 94, 150, 32);
-        draw_pill_button(g, 800, 94, 140, 32, L"Delete Adapter", false, G.hover_id == HIT_BTN_ADAP_DELETE);
-        add_hit(HIT_BTN_ADAP_DELETE, 800, 94, 140, 32);
+        draw_pill_button(g, 640, 86, 150, 32, L"Create / Attach", true, G.hover_id == HIT_BTN_ADAP_CREATE);
+        add_hit(HIT_BTN_ADAP_CREATE, 640, 86, 150, 32);
+        draw_pill_button(g, 800, 86, 140, 32, L"Delete Adapter", false, G.hover_id == HIT_BTN_ADAP_DELETE);
+        add_hit(HIT_BTN_ADAP_DELETE, 800, 86, 140, 32);
 
-        // Row 3: interface_name, address, mask, mtu
-        draw_label(g, 290, 140, L"interface_name");
-        draw_label(g, 480, 140, L"address (IPv4)");
-        draw_label(g, 626, 140, L"subnet_mask");
-        draw_label(g, 796, 140, L"mtu (1280-9000)");
+        // Row 3: interface_name, tunnel_type (Device Description!), address, subnet_mask
+        draw_label(g, 290, 128, L"interface_name");
+        draw_label(g, 466, 128, L"tunnel_type (Device Name)");
+        draw_label(g, 650, 128, L"inet4_address");
+        draw_label(g, 790, 128, L"subnet_mask");
 
-        // Row 4: stack, route_metric, udp_timeout, outbound_ip
-        draw_label(g, 290, 198, L"stack (TUN stack)");
-        draw_label(g, 434, 198, L"route_metric");
-        draw_label(g, 558, 198, L"udp_timeout (s)");
-        draw_label(g, 696, 198, L"outbound_nic (blank=auto)");
+        // Row 4: inet6_address, mtu, stack, dns_mode
+        draw_label(g, 290, 182, L"inet6_address (optional)");
+        draw_label(g, 504, 182, L"mtu");
+        draw_label(g, 594, 182, L"stack");
+        draw_label(g, 718, 182, L"dns_mode");
+        draw_label(g, 842, 182, L"metric");
 
-        // Row 5: route_exclude_address
-        draw_label(g, 290, 256, L"route_exclude_address (comma-separated CIDRs)");
+        // Row 5: udp_timeout, outbound_nic, route_address
+        draw_label(g, 290, 236, L"udp_timeout (s)");
+        draw_label(g, 412, 236, L"outbound_nic (auto)");
+        draw_label(g, 578, 236, L"route_address (include CIDRs)");
 
-        // Row 6: auto_route + strict_route
-        draw_toggle_switch(g, 290, 314, G.cfg.adapter_auto_route, G.hover_id == HIT_TGL_AUTO_ROUTE,
+        // Row 6: route_exclude_address
+        draw_label(g, 290, 290, L"route_exclude_address (excluded CIDRs)");
+
+        // Row 7: auto_route + strict_route
+        draw_toggle_switch(g, 290, 348, G.cfg.adapter_auto_route, G.hover_id == HIT_TGL_AUTO_ROUTE,
                            L"auto_route (Global Split-Default)", L"OFF = Proxifier-only (recommended)");
-        add_hit(HIT_TGL_AUTO_ROUTE, 290, 310, 310, 36);
+        add_hit(HIT_TGL_AUTO_ROUTE, 290, 344, 310, 36);
 
-        draw_toggle_switch(g, 620, 314, G.cfg.adapter_strict_route, G.hover_id == HIT_TGL_STRICT_ROUTE,
+        draw_toggle_switch(g, 620, 348, G.cfg.adapter_strict_route, G.hover_id == HIT_TGL_STRICT_ROUTE,
                            L"strict_route", L"Isolate non-excluded routes");
-        add_hit(HIT_TGL_STRICT_ROUTE, 620, 310, 300, 36);
+        add_hit(HIT_TGL_STRICT_ROUTE, 620, 344, 300, 36);
 
-        // Row 7: sniff + endpoint_independent_nat
-        draw_toggle_switch(g, 290, 364, G.cfg.adapter_sniff, G.hover_id == HIT_TGL_SNIFF,
+        // Row 8: sniff + endpoint_independent_nat
+        draw_toggle_switch(g, 290, 398, G.cfg.adapter_sniff, G.hover_id == HIT_TGL_SNIFF,
                            L"sniff (TLS SNI / HTTP Host)", L"Inspect ClientHello SNI for DPI split");
-        add_hit(HIT_TGL_SNIFF, 290, 360, 310, 36);
+        add_hit(HIT_TGL_SNIFF, 290, 394, 310, 36);
 
-        draw_toggle_switch(g, 620, 364, G.cfg.adapter_endpoint_nat, G.hover_id == HIT_TGL_EP_NAT,
+        draw_toggle_switch(g, 620, 398, G.cfg.adapter_endpoint_nat, G.hover_id == HIT_TGL_EP_NAT,
                            L"endpoint_independent_nat", L"Full-cone UDP NAT mapping");
-        add_hit(HIT_TGL_EP_NAT, 620, 360, 300, 36);
+        add_hit(HIT_TGL_EP_NAT, 620, 394, 300, 36);
 
-        // Row 8: auto_firewall + allow_lan
-        draw_toggle_switch(g, 290, 414, G.cfg.auto_firewall, G.hover_id == HIT_TGL_FIREWALL,
-                           L"Auto-Firewall Rules (Private)");
-        add_hit(HIT_TGL_FIREWALL, 290, 410, 280, 30);
+        // Row 9: auto_firewall + allow_lan
+        draw_toggle_switch(g, 290, 448, G.cfg.auto_firewall, G.hover_id == HIT_TGL_FIREWALL, L"Auto-Firewall Rules");
+        add_hit(HIT_TGL_FIREWALL, 290, 444, 240, 30);
 
-        draw_toggle_switch(g, 620, 414, G.cfg.allow_lan, G.hover_id == HIT_TGL_ALLOW_LAN,
-                           L"Allow LAN (0.0.0.0)");
-        add_hit(HIT_TGL_ALLOW_LAN, 620, 410, 240, 30);
+        draw_toggle_switch(g, 620, 448, G.cfg.allow_lan, G.hover_id == HIT_TGL_ALLOW_LAN, L"Allow LAN (0.0.0.0)");
+        add_hit(HIT_TGL_ALLOW_LAN, 620, 444, 240, 30);
 
-        // Card 2: Proxifier & Persistence Summary
-        draw_glass_card(g, 272, 476, 686, 172, L"PROXIFIER & PERSISTENT ADAPTER NOTES");
+        // Card 2: Compact Persistence & Proxifier Status
+        draw_glass_card(g, 272, 540, 686, 110, L"PROXIFIER & GREYED-OUT PERSISTENCE");
         FontFamily ff(L"Segoe UI");
-        Font fb(&ff, 9.0f, FontStyleRegular, UnitPoint);
+        Font fb(&ff, 8.8f, FontStyleRegular, UnitPoint);
         SolidBrush tb(rgba(203, 213, 225, 240));
         std::wstring guide =
-            L"\u2022 Proxifier Interface Routing: Set Action to 'Direct via " + to_w(G.cfg.adapter_name) +
-            L"' (uses metric " + to_w(std::to_string(G.cfg.adapter_route_metric)) + L" gateway).\n"
-            L"\u2022 Zero-Duplicate Tracking: Uses WintunOpenAdapter() + a fixed GUID so Windows never creates duplicate adapters.\n"
-            L"\u2022 Persistent Mode: Turning the engine OFF keeps the adapter present for Proxifier; click 'Delete Adapter' anytime to remove it.";
-        g.DrawString(guide.c_str(), -1, &fb, RectF(290, 520, 646, 118), nullptr, &tb);
+            L"\u2022 Close to Tray + Keep Greyed-Out keeps '" + to_w(G.cfg.adapter_name) +
+            L"' visible as Disconnected (red-X) in Network Connections when OFF.\n"
+            L"\u2022 Device description uses tunnel_type ('" + to_w(G.cfg.adapter_tunnel_type) +
+            L" Tunnel') with fixed GUID (zero duplicates). Right-click Tray -> Exit to remove.";
+        g.DrawString(guide.c_str(), -1, &fb, RectF(290, 580, 646, 62), nullptr, &tb);
 
     } else if (G.active_tab == 2) {
         draw_glass_card(g, 272, 18, 686, 185, L"BINARY DEPENDENCIES (./bin/)");
@@ -781,7 +801,7 @@ void handle_click(int id) {
         collect_inputs_to_cfg();
         save_config_ini(G.cfg_path, G.cfg);
         G.wintun.ensure_adapter(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
-                                G.cfg.adapter_mtu, G.cfg.adapter_route_metric);
+                                G.cfg.adapter_mtu, G.cfg.adapter_route_metric, G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6);
         InvalidateRect(G.hwnd, nullptr, FALSE);
         return;
     }
@@ -821,6 +841,7 @@ void handle_click(int id) {
             return;
         case HIT_TGL_ADAPTER:      toggle_and_save(G.cfg.adapter_enabled, "adapter_enabled"); return;
         case HIT_TGL_PERSIST:      toggle_and_save(G.cfg.adapter_persist, "adapter_persist"); return;
+        case HIT_TGL_TRAY:         toggle_and_save(G.cfg.close_to_tray, "close_to_tray"); return;
         case HIT_TGL_AUTO_ROUTE:   toggle_and_save(G.cfg.adapter_auto_route, "adapter_auto_route"); return;
         case HIT_TGL_STRICT_ROUTE: toggle_and_save(G.cfg.adapter_strict_route, "adapter_strict_route"); return;
         case HIT_TGL_SNIFF:        toggle_and_save(G.cfg.adapter_sniff, "adapter_sniff"); return;
@@ -909,20 +930,27 @@ void create_inputs() {
     make_edit(848, 512, 86, 24, ID_ED_DOT_PORT);
     make_edit(290, 564, 185, 24, ID_ED_PLAIN_DNS);
 
-    // Tab 1: sing-box-style Adapter Profile
-    make_edit(290, 160, 176, 24, ID_ED_ADAPTER_NAME);
-    make_edit(480, 160, 132, 24, ID_ED_ADAPTER_IP);
-    make_edit(626, 160, 156, 24, ID_ED_ADAPTER_MASK);
-    make_edit(796, 160, 144, 24, ID_ED_ADAPTER_MTU);
+    // Tab 1: Complete sing-box-style Adapter Profile
+    make_edit(290, 148, 164, 24, ID_ED_ADAPTER_NAME);
+    make_edit(466, 148, 172, 24, ID_ED_ADAPTER_TTYPE);
+    make_edit(650, 148, 128, 24, ID_ED_ADAPTER_IP);
+    make_edit(790, 148, 150, 24, ID_ED_ADAPTER_MASK);
 
-    HWND cs = make_cmb(290, 218, 130, 100, ID_CMB_ADAPTER_STACK);
+    make_edit(290, 202, 202, 24, ID_ED_ADAPTER_INET6);
+    make_edit(504, 202, 78, 24, ID_ED_ADAPTER_MTU);
+    HWND cs = make_cmb(594, 202, 112, 100, ID_CMB_ADAPTER_STACK);
     for (const wchar_t* s : {L"mixed", L"system", L"gvisor"})
         SendMessageW(cs, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-    make_edit(434, 218, 110, 24, ID_ED_ADAPTER_METRIC);
-    make_edit(558, 218, 124, 24, ID_ED_ADAPTER_UDP_TO);
-    make_edit(696, 218, 244, 24, ID_ED_OUTBOUND_IP);
+    HWND cdm = make_cmb(718, 202, 112, 100, ID_CMB_ADAPTER_DNSMODE);
+    for (const wchar_t* s : {L"disabled", L"native", L"hijack"})
+        SendMessageW(cdm, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    make_edit(842, 202, 98, 24, ID_ED_ADAPTER_METRIC);
 
-    make_edit(290, 276, 650, 24, ID_ED_ADAPTER_EXCL);
+    make_edit(290, 256, 110, 24, ID_ED_ADAPTER_UDP_TO);
+    make_edit(412, 256, 154, 24, ID_ED_OUTBOUND_IP);
+    make_edit(578, 256, 362, 24, ID_ED_ADAPTER_RADDR);
+
+    make_edit(290, 310, 650, 24, ID_ED_ADAPTER_EXCL);
 
     // Tab 2: Service
     make_edit(290, 286, 240, 24, ID_ED_SVC_NAME);
@@ -940,6 +968,30 @@ void create_inputs() {
         290, 102, 650, 528, G.hwnd, reinterpret_cast<HMENU>(ID_ED_CONSOLE), nullptr, nullptr);
     SendMessageW(con, WM_SETFONT, reinterpret_cast<WPARAM>(G.font_mono), TRUE);
     SendMessageW(con, EM_SETLIMITTEXT, 2000000, 0);
+}
+
+
+void add_tray_icon(HWND hw) {
+    if (G.tray_added) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hw;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+    wcsncpy(nid.szTip, L"GreenTunnel Studio C++ v4.4.0 (Right-click for menu)", 127);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) G.tray_added = true;
+}
+
+void remove_tray_icon(HWND hw) {
+    if (!G.tray_added) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hw;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    G.tray_added = false;
 }
 
 void enable_win11_dark_chrome(HWND hw) {
@@ -1010,6 +1062,41 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 static const char* flts[] = {"ALL", "TRACE", "INFO", "WARNING", "ERROR"};
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hw, ID_CMB_LOG_FILTER), CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < 5) { G.console_filter = flts[sel]; rerender_console(); }
+            } else if (id == ID_TRAY_OPEN) {
+                ShowWindow(hw, SW_SHOW);
+                ShowWindow(hw, SW_RESTORE);
+                SetForegroundWindow(hw);
+            } else if (id == ID_TRAY_TOGGLE) {
+                if (G.running.load()) stop_engine(false);
+                else start_engine();
+            } else if (id == ID_TRAY_DEL_ADAP) {
+                if (G.running.load()) stop_engine(true);
+                else G.wintun.delete_adapter();
+                InvalidateRect(hw, nullptr, FALSE);
+            } else if (id == ID_TRAY_EXIT) {
+                G.force_exit = true;
+                stop_engine(true);
+                remove_tray_icon(hw);
+                DestroyWindow(hw);
+            }
+            return 0;
+        }
+        case WM_APP_TRAY: {
+            if (lp == WM_LBUTTONDBLCLK) {
+                ShowWindow(hw, SW_SHOW);
+                ShowWindow(hw, SW_RESTORE);
+                SetForegroundWindow(hw);
+            } else if (lp == WM_RBUTTONUP) {
+                POINT pt{}; GetCursorPos(&pt);
+                HMENU hm = CreatePopupMenu();
+                AppendMenuW(hm, MF_STRING, ID_TRAY_OPEN, L"Open GreenTunnel Studio");
+                AppendMenuW(hm, MF_STRING, ID_TRAY_TOGGLE, G.running.load() ? L"Stop Engine (Keep Adapter Greyed-Out)" : L"Start Engine");
+                AppendMenuW(hm, MF_STRING, ID_TRAY_DEL_ADAP, L"Delete Virtual Adapter");
+                AppendMenuW(hm, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hm, MF_STRING, ID_TRAY_EXIT, L"Exit (Remove Adapter)");
+                SetForegroundWindow(hw);
+                TrackPopupMenu(hm, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hw, nullptr);
+                DestroyMenu(hm);
             }
             return 0;
         }
@@ -1017,13 +1104,23 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
             stop_engine(true);
+            remove_tray_icon(hw);
             return 1;
         case WM_CLOSE:
+            if (!G.force_exit && G.cfg.close_to_tray && G.cfg.adapter_persist) {
+                // Keep tray resident so the greyed-out Wintun adapter stays present in Network Connections!
+                add_tray_icon(hw);
+                ShowWindow(hw, SW_HIDE);
+                log_info("GUI", "Minimized to System Tray (adapter stays present; right-click Tray -> Exit to quit).");
+                return 0;
+            }
             stop_engine(true);
+            remove_tray_icon(hw);
             DestroyWindow(hw);
             return 0;
         case WM_DESTROY:
             KillTimer(hw, TIMER_STATS);
+            remove_tray_icon(hw);
             PostQuitMessage(0);
             return 0;
     }
@@ -1053,7 +1150,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode (NSSM)
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.3.0 in --headless Windows Service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.4.0 in --headless Windows Service mode.");
         G.sys_proxy.set_service_mode(true);
         G.sys_proxy.recover_if_stranded();
 
@@ -1108,7 +1205,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.3.0 — DPI Bypass & sing-box-style Wintun Adapter",
+        L"GreenTunnel Studio C++ v4.4.0 — DPI Bypass & sing-box-style Wintun Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -1135,14 +1232,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             CloseHandle(probe_mu);
         } else {
             G.wintun.ensure_adapter(G.app_dir, G.cfg.adapter_name, G.cfg.adapter_ip, G.cfg.adapter_mask,
-                                    G.cfg.adapter_mtu, G.cfg.adapter_route_metric);
+                                    G.cfg.adapter_mtu, G.cfg.adapter_route_metric, G.cfg.adapter_tunnel_type, G.cfg.adapter_inet6);
         }
     }
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.3.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.4.0 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
+    if (G.cfg.close_to_tray) add_tray_icon(G.hwnd);
     ShowWindow(G.hwnd, nCmdShow);
     UpdateWindow(G.hwnd);
 

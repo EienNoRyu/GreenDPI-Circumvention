@@ -139,15 +139,19 @@ public:
     // 3. Otherwise creates a new adapter with deterministic kAdapterGuid.
     bool ensure_adapter(const std::filesystem::path& app_dir,
                         const std::string& name, const std::string& ip, const std::string& mask,
-                        int mtu = 1500, int route_metric = 9999) {
+                        int mtu = 1500, int route_metric = 9999,
+                        const std::string& tunnel_type = "GreenTunnel",
+                        const std::string& inet6_cidr = "") {
         if (!load_dll(app_dir)) return false;
         std::string target_name = name.empty() ? "DPI Circumvention" : name;
 
-        if (adapter_ && name_ != target_name) {
+        std::string target_tt = tunnel_type.empty() ? "GreenTunnel" : tunnel_type;
+        if (adapter_ && (name_ != target_name || tunnel_type_ != target_tt)) {
             delete_adapter();
             if (!load_dll(app_dir)) return false;
         }
         name_ = target_name;
+        tunnel_type_ = target_tt;
         ip_   = ip;
         mask_ = mask;
         mtu_  = std::clamp(mtu, 1280, 9000);
@@ -159,7 +163,8 @@ public:
             if (adapter_) {
                 log_info("WINTUN", "Reattached to existing virtual adapter '" + name_ + "' (zero duplicates).");
             } else {
-                adapter_ = fnCreate_(wname.c_str(), L"SingGreenRouter", &kAdapterGuid);
+                std::wstring wtt(tunnel_type_.begin(), tunnel_type_.end());
+                adapter_ = fnCreate_(wname.c_str(), wtt.c_str(), &kAdapterGuid);
                 if (!adapter_) {
                     log_err("WINTUN", "WintunCreateAdapter failed (err=" + std::to_string(GetLastError()) + "). Run as Administrator.");
                     return false;
@@ -185,7 +190,10 @@ public:
         int rc_ip = run_hidden("netsh interface ipv4 set address name=\"" + name_ +
                                "\" static " + ip_ + " " + mask_ + " store=active");
         log_trace("WINTUN", "netsh set address rc=" + std::to_string(rc_ip));
-        log_info("WINTUN", "Virtual adapter '" + name_ + "' READY at " + ip_ + "/" + mask_ +
+        if (!inet6_cidr.empty()) {
+            run_hidden("netsh interface ipv6 add address interface=\"" + name_ + "\" address=" + inet6_cidr + " store=active");
+        }
+        log_info("WINTUN", "Virtual adapter '" + name_ + "' (" + tunnel_type_ + " Tunnel) READY at " + ip_ + "/" + mask_ +
                            " (ifIndex=" + std::to_string(tun_ifidx_) + ", MTU=" + std::to_string(mtu_) + ")");
         return true;
     }
@@ -198,12 +206,14 @@ public:
                const std::string& phys_gw = "",
                PacketCallback on_packet = nullptr,
                int mtu = 1500,
-               int route_metric = 9999) {
+               int route_metric = 9999,
+               const std::string& tunnel_type = "GreenTunnel",
+               const std::string& inet6_cidr = "") {
         stop_session_only();
         auto_fw_ = auto_firewall;
         on_packet_ = std::move(on_packet);
 
-        if (!ensure_adapter(app_dir, name, ip, mask, mtu, route_metric)) {
+        if (!ensure_adapter(app_dir, name, ip, mask, mtu, route_metric, tunnel_type, inet6_cidr)) {
             return false;
         }
 
@@ -389,6 +399,7 @@ private:
     }
 
     std::string name_;
+    std::string tunnel_type_;
     std::string ip_;
     std::string mask_;
     int mtu_ = 1500;
