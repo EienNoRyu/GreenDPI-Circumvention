@@ -1,5 +1,5 @@
 #pragma once
-// config.hpp — Full GreenTunnel v3 + Wintun Adapter + NSSM Service configuration with INI persistence.
+// config.hpp — Full GreenTunnel v3 + sing-box-style Wintun Adapter Profile + NSSM Service configuration.
 
 #include <algorithm>
 #include <cctype>
@@ -16,7 +16,7 @@ struct AppConfig {
     std::string host            = "127.0.0.1";
     int proxy_port              = 8000;
     bool https_only             = false;
-    bool system_proxy           = true;   // GreenTunnel v3 ephemeral System Proxy (snapshot + auto-restore)
+    bool system_proxy           = true;
 
     // --- GreenTunnel v3 Fragmentation ---
     bool dpi_enabled            = true;
@@ -26,13 +26,13 @@ struct AppConfig {
     bool sni_midpoint_split     = true;
 
     // --- GreenTunnel v3 DNS ---
-    std::string dns_mode        = "doh";  // "doh" | "dot" | "plain"
+    std::string dns_mode        = "doh";
     std::string doh_primary     = "https://1.1.1.1/dns-query";
     std::string doh_fallback    = "https://8.8.8.8/dns-query";
     std::string dot_host        = "1.1.1.1";
     int dot_port                = 853;
     std::string plain_dns       = "1.1.1.1";
-    std::string ip_family       = "ipv4"; // "ipv4" | "ipv6" | "ipv4-first" | "ipv6-first"
+    std::string ip_family       = "ipv4";
     bool strict_encrypted_dns   = true;
     int dns_cache_size          = 2048;
 
@@ -42,16 +42,26 @@ struct AppConfig {
     std::string log_level       = "info";
     std::string log_dir         = "logs";
 
-    // --- Wintun Virtual Adapter (Proxifier Routing) ---
+    // --- sing-box-style Wintun Virtual Adapter Profile ---
     bool adapter_enabled        = true;
-    std::string adapter_name    = "SingGreenRouter";
+    bool adapter_persist        = true;   // Keep adapter present even when engine is stopped
+    std::string adapter_name    = "DPI Circumvention";
     std::string adapter_ip      = "10.77.0.1";
     std::string adapter_mask    = "255.255.255.252";
+    int adapter_mtu             = 1500;   // sing-box: mtu (1280..9000)
+    std::string adapter_stack   = "mixed";// sing-box: stack ("mixed" | "system" | "gvisor")
+    int adapter_route_metric    = 9999;   // interface metric (9999 = Proxifier-selective, 5 = global)
+    int adapter_udp_timeout     = 60;     // sing-box: udp_timeout (seconds)
+    bool adapter_auto_route     = false;  // sing-box: auto_route (split-default global routing)
+    bool adapter_strict_route   = false;  // sing-box: strict_route
+    bool adapter_sniff          = true;   // sing-box: sniff (TLS SNI / HTTP Host inspection)
+    bool adapter_endpoint_nat   = true;   // sing-box: endpoint_independent_nat
+    std::string adapter_exclude_cidrs = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
     std::string outbound_ip     = "";
     bool allow_lan              = false;
     bool auto_firewall          = true;
 
-    // --- Legacy compatibility fields (for unit tests) ---
+    // --- Legacy compatibility fields ---
     std::string routing_mode    = "hybrid";
     bool windivert_https        = true;
     bool windivert_http         = true;
@@ -101,43 +111,53 @@ inline AppConfig load_config_ini(const std::filesystem::path& path) {
     auto get = [&](const char* k, const std::string& d) {
         auto it = kv.find(k); return it == kv.end() ? d : it->second;
     };
-    c.host               = get("host", c.host);
-    c.proxy_port         = parse_int(get("proxy_port", std::to_string(c.proxy_port)), c.proxy_port);
-    c.https_only         = parse_bool(get("https_only", "0"), c.https_only);
-    c.system_proxy       = parse_bool(get("system_proxy", "1"), c.system_proxy);
+    c.host                 = get("host", c.host);
+    c.proxy_port           = parse_int(get("proxy_port", std::to_string(c.proxy_port)), c.proxy_port);
+    c.https_only           = parse_bool(get("https_only", "0"), c.https_only);
+    c.system_proxy         = parse_bool(get("system_proxy", "1"), c.system_proxy);
 
-    c.dpi_enabled        = parse_bool(get("dpi_enabled", "1"), c.dpi_enabled);
-    c.fragment_size      = parse_int(get("fragment_size", "40"), c.fragment_size);
-    c.tls_records        = parse_bool(get("tls_records", "0"), c.tls_records);
-    c.fragment_delay_ms  = parse_int(get("fragment_delay_ms", "0"), c.fragment_delay_ms);
-    c.sni_midpoint_split = parse_bool(get("sni_midpoint_split", "1"), c.sni_midpoint_split);
+    c.dpi_enabled          = parse_bool(get("dpi_enabled", "1"), c.dpi_enabled);
+    c.fragment_size        = parse_int(get("fragment_size", "40"), c.fragment_size);
+    c.tls_records          = parse_bool(get("tls_records", "0"), c.tls_records);
+    c.fragment_delay_ms    = parse_int(get("fragment_delay_ms", "0"), c.fragment_delay_ms);
+    c.sni_midpoint_split   = parse_bool(get("sni_midpoint_split", "1"), c.sni_midpoint_split);
 
-    c.dns_mode           = get("dns_mode", c.dns_mode);
-    c.doh_primary        = get("doh_primary", c.doh_primary);
-    c.doh_fallback       = get("doh_fallback", c.doh_fallback);
-    c.dot_host           = get("dot_host", c.dot_host);
-    c.dot_port           = parse_int(get("dot_port", "853"), c.dot_port);
-    c.plain_dns          = get("plain_dns", c.plain_dns);
-    c.ip_family          = get("ip_family", c.ip_family);
+    c.dns_mode             = get("dns_mode", c.dns_mode);
+    c.doh_primary          = get("doh_primary", c.doh_primary);
+    c.doh_fallback         = get("doh_fallback", c.doh_fallback);
+    c.dot_host             = get("dot_host", c.dot_host);
+    c.dot_port             = parse_int(get("dot_port", "853"), c.dot_port);
+    c.plain_dns            = get("plain_dns", c.plain_dns);
+    c.ip_family            = get("ip_family", c.ip_family);
     c.strict_encrypted_dns = parse_bool(get("strict_encrypted_dns", "1"), c.strict_encrypted_dns);
-    c.dns_cache_size     = parse_int(get("dns_cache_size", "2048"), c.dns_cache_size);
+    c.dns_cache_size       = parse_int(get("dns_cache_size", "2048"), c.dns_cache_size);
 
-    c.turn_on_at_launch  = parse_bool(get("turn_on_at_launch", "0"), c.turn_on_at_launch);
-    c.launch_at_login    = parse_bool(get("launch_at_login", "0"), c.launch_at_login);
-    c.log_level          = get("log_level", c.log_level);
-    c.log_dir            = get("log_dir", c.log_dir);
+    c.turn_on_at_launch    = parse_bool(get("turn_on_at_launch", "0"), c.turn_on_at_launch);
+    c.launch_at_login      = parse_bool(get("launch_at_login", "0"), c.launch_at_login);
+    c.log_level            = get("log_level", c.log_level);
+    c.log_dir              = get("log_dir", c.log_dir);
 
-    c.adapter_enabled    = parse_bool(get("adapter_enabled", "1"), c.adapter_enabled);
-    c.adapter_name       = get("adapter_name", c.adapter_name);
-    c.adapter_ip         = get("adapter_ip", c.adapter_ip);
-    c.adapter_mask       = get("adapter_mask", c.adapter_mask);
-    c.outbound_ip        = get("outbound_ip", c.outbound_ip);
-    c.allow_lan          = parse_bool(get("allow_lan", "0"), c.allow_lan);
-    c.auto_firewall      = parse_bool(get("auto_firewall", "1"), c.auto_firewall);
+    c.adapter_enabled      = parse_bool(get("adapter_enabled", "1"), c.adapter_enabled);
+    c.adapter_persist      = parse_bool(get("adapter_persist", "1"), c.adapter_persist);
+    c.adapter_name         = get("adapter_name", c.adapter_name);
+    c.adapter_ip           = get("adapter_ip", c.adapter_ip);
+    c.adapter_mask         = get("adapter_mask", c.adapter_mask);
+    c.adapter_mtu          = std::clamp(parse_int(get("adapter_mtu", "1500"), 1500), 1280, 9000);
+    c.adapter_stack        = get("adapter_stack", c.adapter_stack);
+    c.adapter_route_metric = std::clamp(parse_int(get("adapter_route_metric", "9999"), 9999), 1, 9999);
+    c.adapter_udp_timeout  = std::clamp(parse_int(get("adapter_udp_timeout", "60"), 60), 10, 600);
+    c.adapter_auto_route   = parse_bool(get("adapter_auto_route", "0"), c.adapter_auto_route);
+    c.adapter_strict_route = parse_bool(get("adapter_strict_route", "0"), c.adapter_strict_route);
+    c.adapter_sniff        = parse_bool(get("adapter_sniff", "1"), c.adapter_sniff);
+    c.adapter_endpoint_nat = parse_bool(get("adapter_endpoint_nat", "1"), c.adapter_endpoint_nat);
+    c.adapter_exclude_cidrs= get("adapter_exclude_cidrs", c.adapter_exclude_cidrs);
+    c.outbound_ip          = get("outbound_ip", c.outbound_ip);
+    c.allow_lan            = parse_bool(get("allow_lan", "0"), c.allow_lan);
+    c.auto_firewall        = parse_bool(get("auto_firewall", "1"), c.auto_firewall);
 
-    c.service_name       = get("service_name", c.service_name);
-    c.service_display    = get("service_display", c.service_display);
-    c.service_startup    = get("service_startup", c.service_startup);
+    c.service_name         = get("service_name", c.service_name);
+    c.service_display      = get("service_display", c.service_display);
+    c.service_startup      = get("service_startup", c.service_startup);
     return c;
 }
 
@@ -169,9 +189,19 @@ inline bool save_config_ini(const std::filesystem::path& path, const AppConfig& 
     f << "log_dir=" << c.log_dir << "\n\n";
     f << "[Adapter]\n";
     f << "adapter_enabled=" << (c.adapter_enabled ? 1 : 0) << "\n";
+    f << "adapter_persist=" << (c.adapter_persist ? 1 : 0) << "\n";
     f << "adapter_name=" << c.adapter_name << "\n";
     f << "adapter_ip=" << c.adapter_ip << "\n";
     f << "adapter_mask=" << c.adapter_mask << "\n";
+    f << "adapter_mtu=" << c.adapter_mtu << "\n";
+    f << "adapter_stack=" << c.adapter_stack << "\n";
+    f << "adapter_route_metric=" << c.adapter_route_metric << "\n";
+    f << "adapter_udp_timeout=" << c.adapter_udp_timeout << "\n";
+    f << "adapter_auto_route=" << (c.adapter_auto_route ? 1 : 0) << "\n";
+    f << "adapter_strict_route=" << (c.adapter_strict_route ? 1 : 0) << "\n";
+    f << "adapter_sniff=" << (c.adapter_sniff ? 1 : 0) << "\n";
+    f << "adapter_endpoint_nat=" << (c.adapter_endpoint_nat ? 1 : 0) << "\n";
+    f << "adapter_exclude_cidrs=" << c.adapter_exclude_cidrs << "\n";
     f << "outbound_ip=" << c.outbound_ip << "\n";
     f << "allow_lan=" << (c.allow_lan ? 1 : 0) << "\n";
     f << "auto_firewall=" << (c.auto_firewall ? 1 : 0) << "\n\n";
