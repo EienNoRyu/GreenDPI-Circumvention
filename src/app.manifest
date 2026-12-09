@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-      version="4.0.0.0"
+      version="4.0.1.0"
       processorArchitecture="amd64"
       name="SingGreenRouter.Cpp"
       type="win32"/>
-  <description>SingGreenRouter C++ v4.0.0 — Global Wintun TUN DPI Bypass &amp; Proxifier Engine</description>
+  <description>SingGreenRouter C++ v4.0.1 — Global Wintun TUN DPI Bypass &amp; Proxifier Engine</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

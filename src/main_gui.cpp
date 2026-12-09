@@ -1,4 +1,4 @@
-// main_gui.cpp — GreenTunnel Studio C++ v4.0.0 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
+// main_gui.cpp — GreenTunnel Studio C++ v4.0.1 (Native Glossy GDI+ Glassmorphic GUI + GreenTunnel v3 Engine + Wintun Adapter).
 // Exposes all GreenTunnel v3 options + crash-safe ephemeral System Proxy + Wintun Virtual Adapter for Proxifier + NSSM Service.
 // Statically linked 64-bit Windows executable — zero non-system DLL dependencies.
 
@@ -281,7 +281,7 @@ bool start_engine() {
         return false;
     }
 
-    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.0.0 (port=" + std::to_string(G.cfg.proxy_port) +
+    log_info("ENGINE", "[START] Starting GreenTunnel Studio C++ v4.0.1 (port=" + std::to_string(G.cfg.proxy_port) +
                        ", frag=" + std::to_string(G.cfg.fragment_size) + "B, tls_records=" +
                        std::string(G.cfg.tls_records ? "ON" : "OFF") + ", sys_proxy=" +
                        std::string(G.cfg.system_proxy ? "ON" : "OFF") + ", wintun=" +
@@ -332,14 +332,16 @@ void stop_engine() {
 }
 
 void run_nyaa_test() {
-    std::string ep = "127.0.0.1:" + std::to_string(G.cfg.proxy_port);
-    log_info("DIAG", "[START] Testing https://nyaa.si via GreenTunnel Proxy (" + ep + ") & OS Default Proxy...");
-    std::thread([ep]() {
-        auto probe = [](const std::string& label, DWORD access_type, const std::wstring& proxy_w) {
-            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.0", access_type,
-                                       proxy_w.empty() ? WINHTTP_NO_PROXY_NAME : proxy_w.c_str(),
-                                       WINHTTP_NO_PROXY_BYPASS, 0);
-            if (!hS) { log_err("DIAG", std::string(label) + ": WinHttpOpen failed."); return; }
+    std::string loop_ep = "127.0.0.1:" + std::to_string(G.cfg.proxy_port);
+    std::string adap_ep = G.cfg.adapter_ip + ":" + std::to_string(G.cfg.proxy_port);
+    bool adap_on = G.wintun && G.wintun->is_up();
+    log_info("DIAG", "[START] Testing https://nyaa.si via Loopback (" + loop_ep + ") AND Wintun Adapter (" + adap_ep + ")...");
+    std::thread([loop_ep, adap_ep, adap_on]() {
+        auto probe = [](const std::string& label, const std::string& ep) {
+            std::wstring pw(ep.begin(), ep.end());
+            HINTERNET hS = WinHttpOpen(L"GreenTunnelStudio/4.0.1", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                       pw.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!hS) { log_err("DIAG", label + ": WinHttpOpen failed err=" + std::to_string(GetLastError())); return; }
             WinHttpSetTimeouts(hS, 8000, 8000, 8000, 8000);
             HINTERNET hC = WinHttpConnect(hS, L"nyaa.si", INTERNET_DEFAULT_HTTPS_PORT, 0);
             HINTERNET hR = hC ? WinHttpOpenRequest(hC, L"HEAD", L"/", nullptr, WINHTTP_NO_REFERER,
@@ -349,17 +351,18 @@ void run_nyaa_test() {
                 DWORD status = 0, sz = sizeof(status);
                 WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-                log_info("DIAG", std::string("[OK] ") + label + " -> https://nyaa.si returned HTTP " + std::to_string(status));
+                log_info("DIAG", "[OK] " + label + " -> https://nyaa.si returned HTTP " + std::to_string(status));
             } else {
-                log_err("DIAG", std::string(label) + " -> https://nyaa.si failed, WinHTTP err=" + std::to_string(GetLastError()));
+                log_err("DIAG", label + " -> https://nyaa.si failed, WinHTTP err=" + std::to_string(GetLastError()));
             }
             if (hR) WinHttpCloseHandle(hR);
             if (hC) WinHttpCloseHandle(hC);
             WinHttpCloseHandle(hS);
         };
-        std::wstring pw(ep.begin(), ep.end());
-        probe("GreenTunnel Proxy (" + ep + ")", WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw);
-        probe("Browser / OS Automatic Proxy", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, L"");
+        probe("Loopback Proxy (" + loop_ep + ")", loop_ep);
+        if (adap_on) {
+            probe("Wintun Adapter Proxy (" + adap_ep + ")", adap_ep);
+        }
     }).detach();
 }
 
@@ -455,7 +458,7 @@ void render_window(HDC hdc, int w, int h) {
         g.DrawPath(&brim, &bp);
         Font fb(&ff, 7.6f, FontStyleBold, UnitPoint);
         SolidBrush ftb(rgba(110, 231, 183, 255));
-        g.DrawString(L"STUDIO v4.0", -1, &fb, PointF(152.0f, 24.0f), &ftb);
+        g.DrawString(L"STUDIO v4.0.1", -1, &fb, PointF(152.0f, 24.0f), &ftb);
     }
 
     // 3. Iconic Glowing GreenTunnel Power Orb
@@ -938,7 +941,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     // Headless Windows Service mode
     if (lpCmdLine && std::wstring(lpCmdLine).find(L"--headless") != std::wstring::npos) {
-        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.0.0 in --headless service mode.");
+        log_info("MAIN", "Starting GreenTunnel Studio C++ v4.0.1 in --headless service mode.");
         start_engine();
         while (G.running.load()) Sleep(500);
         stop_engine();
@@ -968,7 +971,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     G.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"GreenTunnel Studio C++ v4.0.0 — DPI Bypass & Wintun Proxifier Adapter",
+        L"GreenTunnel Studio C++ v4.0.1 — DPI Bypass & Wintun Proxifier Adapter",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
@@ -989,7 +992,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     });
 
     SetTimer(G.hwnd, TIMER_STATS, 500, nullptr);
-    log_info("GUI", "[START] GreenTunnel Studio C++ v4.0.0 initialized (TRACE log: " +
+    log_info("GUI", "[START] GreenTunnel Studio C++ v4.0.1 initialized (TRACE log: " +
                     TraceLogger::instance().log_path().string() + ")");
 
     ShowWindow(G.hwnd, nCmdShow);

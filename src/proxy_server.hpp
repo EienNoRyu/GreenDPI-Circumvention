@@ -1,10 +1,11 @@
 #pragma once
-// proxy_server.hpp — GreenTunnel v3 Native C++20 Engine (HTTP/HTTPS CONNECT + SOCKS5 Mixed Inbound)
-// with live TX/RX/Connection telemetry, 40B ClientHello fragmentation, RFC 8484 DoH, and physical-NIC binding.
+// proxy_server.hpp — GreenTunnel v3 Native C++20 Engine (HTTP/HTTPS CONNECT + SOCKS5 + SOCKS4/4a Mixed Inbound)
+// with live TX/RX/Connection telemetry, 40B ClientHello fragmentation, RFC 8484 DoH, and full inbound trace logging.
 
 #ifdef _WIN32
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -80,7 +81,7 @@ public:
         running_ = true;
         accept_thread_ = std::thread(&MixedProxyServer::accept_loop, this);
         log_info("GREENTUNNEL", "GreenTunnel v3 Engine listening on " + listen_addr + ":" +
-                                std::to_string(cfg.proxy_port) + " (HTTP/HTTPS CONNECT + SOCKS5, frag=" +
+                                std::to_string(cfg.proxy_port) + " (HTTP/HTTPS + SOCKS5 + SOCKS4a, frag=" +
                                 std::to_string(cfg.fragment_size) + "B, tls_records=" +
                                 std::string(cfg.tls_records ? "ON" : "OFF") + ", dns=" + cfg.dns_mode + ")");
         return true;
@@ -120,7 +121,33 @@ private:
         return true;
     }
 
-    SOCKET connect_upstream(const std::string& host, uint16_t port, uint64_t cid) {
+    static bool recv_cstr(SOCKET s, std::string& out, size_t max_len = 512) {
+        out.clear();
+        char ch = 0;
+        while (out.size() < max_len) {
+            if (recv(s, &ch, 1, 0) != 1) return false;
+            if (ch == '\0') return true;
+            out.push_back(ch);
+        }
+        return false;
+    }
+
+    static std::string sock_endpoint(SOCKET s, bool local) {
+        sockaddr_in sa{};
+        int len = sizeof(sa);
+        int rc = local ? getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len)
+                       : getpeername(s, reinterpret_cast<sockaddr*>(&sa), &len);
+        if (rc != 0) return "?";
+        char buf[64]{};
+        inet_ntop(AF_INET, &sa.sin_addr, buf, sizeof(buf));
+        return std::string(buf) + ":" + std::to_string(ntohs(sa.sin_port));
+    }
+
+    SOCKET connect_upstream(const std::string& raw_host, uint16_t port, uint64_t cid) {
+        std::string host = raw_host;
+        if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+            host = host.substr(1, host.size() - 2);
+        }
         std::string ip = host;
         in_addr tmp{};
         if (inet_pton(AF_INET, host.c_str(), &tmp) != 1) {
@@ -140,7 +167,10 @@ private:
                 }
             }
         }
-        if (ip.empty()) return INVALID_SOCKET;
+        if (ip.empty()) {
+            log_warn("PROXY", "[conn=" + std::to_string(cid) + "] DNS resolution failed for " + host);
+            return INVALID_SOCKET;
+        }
 
         SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (up == INVALID_SOCKET) return INVALID_SOCKET;
@@ -167,6 +197,9 @@ private:
         dst.sin_port = htons(port);
         if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1 ||
             connect(up, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == SOCKET_ERROR) {
+            int wsa = WSAGetLastError();
+            log_warn("PROXY", "[conn=" + std::to_string(cid) + "] connect(" + host + " [" + ip + "]:" +
+                              std::to_string(port) + ") failed wsa=" + std::to_string(wsa));
             closesocket(up);
             return INVALID_SOCKET;
         }
@@ -238,6 +271,23 @@ private:
         if (t_down.joinable()) t_down.join();
     }
 
+    static std::string rewrite_plain_http_request(const std::string& req) {
+        size_t eol = req.find("\r\n");
+        if (eol == std::string::npos) return req;
+        std::string line = req.substr(0, eol);
+        size_t sp1 = line.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? line.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return req;
+        std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+        if (target.rfind("http://", 0) == 0) {
+            size_t slash = target.find('/', 7);
+            std::string path = (slash == std::string::npos) ? "/" : target.substr(slash);
+            std::string rebuilt = line.substr(0, sp1 + 1) + path + line.substr(sp2) + req.substr(eol);
+            return rebuilt;
+        }
+        return req;
+    }
+
     void handle_client(SOCKET c, uint64_t cid) {
         struct ConnGuard {
             ProxyStats& st;
@@ -248,11 +298,13 @@ private:
             ~ConnGuard() { st.active_conns.fetch_sub(1, std::memory_order_relaxed); }
         } guard{stats_};
 
+        std::string peer = sock_endpoint(c, false);
+        std::string loc  = sock_endpoint(c, true);
         uint8_t b0 = 0;
         if (recv(c, reinterpret_cast<char*>(&b0), 1, 0) != 1) { closesocket(c); return; }
 
         if (b0 == 0x05) {
-            // SOCKS5 (for Proxifier / non-HTTP apps)
+            // SOCKS5 (RFC 1928)
             uint8_t nmethods = 0;
             if (!recv_exact(c, &nmethods, 1)) { closesocket(c); return; }
             std::vector<uint8_t> methods(nmethods);
@@ -261,7 +313,11 @@ private:
             if (!send_all(c, rep_auth, 2)) { closesocket(c); return; }
 
             uint8_t hdr[4]{};
-            if (!recv_exact(c, hdr, 4) || hdr[1] != 0x01) { closesocket(c); return; }
+            if (!recv_exact(c, hdr, 4) || hdr[1] != 0x01) {
+                log_trace("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS5 unsupported cmd=" + std::to_string(hdr[1]) + " on " + loc);
+                closesocket(c);
+                return;
+            }
             std::string host;
             if (hdr[3] == 0x01) {
                 uint8_t ip4[4]{};
@@ -274,12 +330,21 @@ private:
                 if (!recv_exact(c, &dlen, 1)) { closesocket(c); return; }
                 host.resize(dlen);
                 if (!recv_exact(c, reinterpret_cast<uint8_t*>(host.data()), dlen)) { closesocket(c); return; }
+            } else if (hdr[3] == 0x04) {
+                uint8_t ip6[16]{};
+                if (!recv_exact(c, ip6, 16)) { closesocket(c); return; }
+                char buf[64]{};
+                inet_ntop(AF_INET6, ip6, buf, sizeof(buf));
+                host = buf;
             } else {
-                closesocket(c); return;
+                log_warn("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS5 unknown atyp=" + std::to_string(hdr[3]));
+                closesocket(c);
+                return;
             }
             uint8_t pbuf[2]{};
             if (!recv_exact(c, pbuf, 2)) { closesocket(c); return; }
             uint16_t port = (uint16_t(pbuf[0]) << 8) | pbuf[1];
+            log_trace("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS5 " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
 
             SOCKET up = connect_upstream(host, port, cid);
             if (up == INVALID_SOCKET) {
@@ -295,6 +360,36 @@ private:
             return;
         }
 
+        if (b0 == 0x04) {
+            // SOCKS4 / SOCKS4a
+            uint8_t hdr[7]{};
+            if (!recv_exact(c, hdr, 7) || hdr[0] != 0x01) { closesocket(c); return; }
+            uint16_t port = (uint16_t(hdr[1]) << 8) | hdr[2];
+            std::string userid, host;
+            if (!recv_cstr(c, userid)) { closesocket(c); return; }
+            if (hdr[3] == 0 && hdr[4] == 0 && hdr[5] == 0 && hdr[6] != 0) {
+                // SOCKS4a domain name
+                if (!recv_cstr(c, host)) { closesocket(c); return; }
+            } else {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", hdr[3], hdr[4], hdr[5], hdr[6]);
+                host = buf;
+            }
+            log_trace("PROXY", "[conn=" + std::to_string(cid) + "] SOCKS4a " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
+            SOCKET up = connect_upstream(host, port, cid);
+            if (up == INVALID_SOCKET) {
+                uint8_t fail[8] = {0x00, 0x5B, 0, 0, 0, 0, 0, 0};
+                send_all(c, fail, 8);
+                closesocket(c);
+                return;
+            }
+            uint8_t ok[8] = {0x00, 0x5A, hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]};
+            if (send_all(c, ok, 8)) relay_bidirectional(c, up, cid, {});
+            closesocket(up);
+            closesocket(c);
+            return;
+        }
+
         // HTTP CONNECT or plain HTTP
         std::string req(1, static_cast<char>(b0));
         char ch = 0;
@@ -303,7 +398,11 @@ private:
             req.push_back(ch);
         }
         size_t eol = req.find("\r\n");
-        if (eol == std::string::npos) { closesocket(c); return; }
+        if (eol == std::string::npos) {
+            log_trace("PROXY", "[conn=" + std::to_string(cid) + "] Malformed non-HTTP/SOCKS request on " + loc + " b0=" + std::to_string(b0));
+            closesocket(c);
+            return;
+        }
         std::istringstream iss(req.substr(0, eol));
         std::string method, target;
         iss >> method >> target;
@@ -316,6 +415,7 @@ private:
                 host = target.substr(0, col);
                 try { port = static_cast<uint16_t>(std::stoi(target.substr(col + 1))); } catch (...) {}
             }
+            log_trace("PROXY", "[conn=" + std::to_string(cid) + "] HTTP CONNECT " + peer + " -> " + loc + " target=" + host + ":" + std::to_string(port));
             SOCKET up = connect_upstream(host, port, cid);
             if (up == INVALID_SOCKET) {
                 const char* err = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
@@ -354,9 +454,11 @@ private:
             }
         }
         if (!host.empty()) {
+            log_trace("PROXY", "[conn=" + std::to_string(cid) + "] HTTP " + method + " " + peer + " -> " + loc + " host=" + host + ":" + std::to_string(port));
             SOCKET up = connect_upstream(host, port, cid);
             if (up != INVALID_SOCKET) {
-                std::vector<uint8_t> first(req.begin(), req.end());
+                std::string rewritten = rewrite_plain_http_request(req);
+                std::vector<uint8_t> first(rewritten.begin(), rewritten.end());
                 relay_bidirectional(c, up, cid, first);
                 closesocket(up);
             }
