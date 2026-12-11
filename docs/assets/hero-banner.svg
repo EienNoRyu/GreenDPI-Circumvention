@@ -1,32 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1220"/>
-      <stop offset="55%" stop-color="#0f1b2d"/>
-      <stop offset="100%" stop-color="#0a241d"/>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#091310"/>
+      <stop offset="100%" stop-color="#0d1117"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#34d399"/>
+    <linearGradient id="acc" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#10B981"/>
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
-    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" fill-opacity="0.08"/>
+    </pattern>
+    <style>
+      .sweep { animation: sweep 5.5s ease-in-out infinite; }
+      .pulse { animation: pulse 2.4s ease-in-out infinite; }
+      .orb { animation: orb 7s ease-in-out infinite; }
+      @keyframes sweep {
+        0%, 100% { transform: translateX(-180px); opacity: 0.25; }
+        50% { transform: translateX(920px); opacity: 0.85; }
+      }
+      @keyframes pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @keyframes orb {
+        0%, 100% { transform: translateY(0px); }
+        50% { transform: translateY(-8px); }
+      }
+    </style>
   </defs>
-  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
-  <rect x="1" y="1" width="1198" height="318" rx="17" fill="none" stroke="#1e3a34" stroke-width="2"/>
-  <circle cx="980" cy="160" r="155" fill="url(#glow)"/>
-  <circle cx="980" cy="160" r="96" fill="#0d1f1b" stroke="url(#accent)" stroke-width="5"/>
-  <path d="M944 196 V148 C944 126 960 112 980 112 C1000 112 1016 126 1016 148 V196" fill="none" stroke="#34d399" stroke-width="14" stroke-linecap="round"/>
-  <circle cx="980" cy="158" r="10" fill="#10b981"/>
-  <text x="64" y="92" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="3">GREENTUNNEL STUDIO C++20 • WINDOWS x64 NATIVE</text>
-  <text x="64" y="154" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="52" font-weight="800">GreenDPI Circumvention</text>
-  <text x="64" y="198" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="20">Surgical SNI-Midpoint DPI Bypass • Persistent sing-box-Style Wintun Adapter • Encrypted DoH</text>
-  <rect x="64" y="232" width="178" height="36" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-width="1.5"/>
-  <text x="153" y="255" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Zero-Restart Failover</text>
-  <rect x="256" y="232" width="196" height="36" rx="8" fill="#0ea5e9" fill-opacity="0.15" stroke="#38bdf8" stroke-width="1.5"/>
-  <text x="354" y="255" text-anchor="middle" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Dual-Service Persistence</text>
-  <rect x="466" y="232" width="214" height="36" rx="8" fill="#8b5cf6" fill-opacity="0.15" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="573" y="255" text-anchor="middle" fill="#c4b5fd" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Adaptive 1280B Mobile MSS</text>
+  <rect width="1200" height="280" rx="18" fill="url(#bg)" stroke="#10B981" stroke-opacity="0.32" stroke-width="1.5"/>
+  <rect width="1200" height="280" rx="18" fill="url(#grid)"/>
+  <rect x="0" y="0" width="320" height="3" fill="url(#acc)" class="sweep"/>
+  <g class="orb">
+    <circle cx="1060" cy="140" r="88" fill="#10B981" fill-opacity="0.09"/>
+    <circle cx="1060" cy="140" r="54" fill="none" stroke="#10B981" stroke-opacity="0.35" stroke-width="2" stroke-dasharray="10 8"/>
+    <circle cx="1060" cy="140" r="18" fill="#10B981" class="pulse"/>
+  </g>
+  <circle cx="58" cy="56" r="5" fill="#10B981" class="pulse"/>
+  <text x="74" y="61" fill="#10B981" font-family="Inter,Segoe UI,system-ui,sans-serif" font-size="13" font-weight="700" letter-spacing="2">SHINRABANSHOUNORYUUSHIN</text>
+  <text x="54" y="128" fill="#f8fafc" font-family="Inter,Segoe UI,system-ui,sans-serif" font-size="44" font-weight="800">GreenDPI</text>
+  <text x="54" y="168" fill="#cbd5e1" font-family="Inter,Segoe UI,system-ui,sans-serif" font-size="19" font-weight="500">Bypass ISP throttling without touching System Proxy.</text>
+  <rect x="54" y="198" width="660" height="40" rx="10" fill="#0f172a" stroke="#10B981" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="72" y="224" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="15" font-weight="600">$ SingGreenRouter.exe   # zero proxy leak</text>
 </svg>
