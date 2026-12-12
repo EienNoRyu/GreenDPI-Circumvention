@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/hero-banner.svg" alt="GreenDPI Circumvention" width="100%" />
+  <img src="docs/assets/hero-banner.webp" alt="GreenDPI Circumvention" width="100%" />
   <br /><br />
   <a href="https://github.com/ShinraBanshouNoRyuushin/GreenDPI-Circumvention/releases/latest"><img src="https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/GreenDPI-Circumvention?style=flat-square&color=10B981" alt="Release" /></a>
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square" alt="C++20" />
